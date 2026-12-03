@@ -1,0 +1,64 @@
+name: Long fuzz
+
+# Each fuzz target for hours rather than the CI smoke run's 60 seconds, one
+# target per job. Run it by hand on the commit to check, before a release.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit, tag or branch to fuzz"
+        required: true
+      seconds:
+        description: "Seconds per target (at most 20,400: a job ends at 6 hours)"
+        required: true
+        default: "19800"
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      RUSTFLAGS: ""
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          [endpoint, route_pattern, route_match, path_check, request_fields, exchange, upstream_response, forwarded_append, differential]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+      # The prebuilt cargo-fuzz is a musl build; every call names the gnu target.
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: The commit fuzzed
+        run: git log -1 --format='%H %s'
+      - name: Build the target
+        working-directory: fuzz
+        run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu ${{ matrix.target }}
+      - name: Run
+        working-directory: fuzz
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus/${{ matrix.target }}" "$RUNNER_TEMP/artifacts/${{ matrix.target }}"
+          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} "$RUNNER_TEMP/corpus/${{ matrix.target }}" -- \
+            -max_total_time=${{ inputs.seconds }} -dict=proxy.dict -print_final_stats=1 \
+            -artifact_prefix="$RUNNER_TEMP/artifacts/${{ matrix.target }}/"
+      - name: Upload the crashing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: ${{ runner.temp }}/artifacts/${{ matrix.target }}/
+      - name: Upload the corpus
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: ${{ runner.temp }}/corpus/${{ matrix.target }}/
+          retention-days: 30
