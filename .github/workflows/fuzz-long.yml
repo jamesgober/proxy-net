@@ -2,6 +2,8 @@ name: Long fuzz
 
 # Each fuzz target for hours rather than the CI smoke run's 60 seconds, one
 # target per job. Run it by hand on the commit to check, before a release.
+# A campaign longer than one job (6 hours) is a chain of runs: each run takes
+# the corpus an earlier run uploaded (`seed_run`) and goes on from it.
 on:
   workflow_dispatch:
     inputs:
@@ -12,6 +14,18 @@ on:
         description: "Seconds per target (at most 20,400: a job ends at 6 hours)"
         required: true
         default: "19800"
+      targets:
+        description: "Targets, as a JSON list"
+        required: true
+        default: '["endpoint", "route_pattern", "route_match", "path_check", "request_fields", "exchange", "upstream_response", "forwarded_append", "differential"]'
+      seed_run:
+        description: "Id of an earlier Long fuzz run whose corpora to start from (empty: start from nothing)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   fuzz:
@@ -23,8 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          [endpoint, route_pattern, route_match, path_check, request_fields, exchange, upstream_response, forwarded_append, differential]
+        target: ${{ fromJSON(inputs.targets) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,10 +55,19 @@ jobs:
       - name: Build the target
         working-directory: fuzz
         run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu ${{ matrix.target }}
+      - name: Take the corpus of run ${{ inputs.seed_run }}
+        if: inputs.seed_run != ''
+        uses: actions/download-artifact@v5
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: ${{ runner.temp }}/corpus/${{ matrix.target }}
+          run-id: ${{ inputs.seed_run }}
+          github-token: ${{ github.token }}
       - name: Run
         working-directory: fuzz
         run: |
           mkdir -p "$RUNNER_TEMP/corpus/${{ matrix.target }}" "$RUNNER_TEMP/artifacts/${{ matrix.target }}"
+          echo "corpus at start: $(ls "$RUNNER_TEMP/corpus/${{ matrix.target }}" | wc -l) inputs"
           cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} "$RUNNER_TEMP/corpus/${{ matrix.target }}" -- \
             -max_total_time=${{ inputs.seconds }} -dict=proxy.dict -print_final_stats=1 \
             -artifact_prefix="$RUNNER_TEMP/artifacts/${{ matrix.target }}/"
