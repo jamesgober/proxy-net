@@ -34,8 +34,10 @@ jobs:
     timeout-minutes: 355
     env:
       RUSTFLAGS: ""
+    # Two jobs at a time, so a long run leaves room for other CI on the account.
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         target: ${{ fromJSON(inputs.targets) }}
     steps:
