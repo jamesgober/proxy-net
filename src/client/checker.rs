@@ -116,7 +116,14 @@ fn run(shared: &Shared, stop: &Stop) {
             let Some(check) = rt.config.pool_at(p).and_then(|c| c.health()) else {
                 continue;
             };
+            let began = Instant::now();
             let ok = probe(&rt, p, id);
+            if let Some(cfg) = rt.config.pool_at(p) {
+                if let Some(e) = cfg.endpoints().get(id.index()) {
+                    rt.observer
+                        .health_checked(cfg.name(), e.addr(), ok, began.elapsed());
+                }
+            }
             if let Some(pool) = rt.pools.get(p) {
                 if let Some(t) = pool.health.check_result(id, ok, rt.tick()) {
                     rt.changed(p, t);
@@ -253,7 +260,11 @@ fn probe(rt: &Runtime, p: usize, id: EndpointId) -> bool {
                     .map(str::to_string)
                     .unwrap_or_else(|| endpoint.addr().to_string()),
             };
-            let request = Request::new("GET", path).header("host", host).close();
+            let mut request = Request::new("GET", path).header("host", host);
+            for (name, value) in check.headers_value() {
+                request = request.header(name, value.as_bytes());
+            }
+            let request = request.close();
             let mut http = ClientConn::with_limits(http_net::Limits::default().with_max_body(4096));
             let mut out = Vec::new();
             if http.send_request(&request, &mut out).is_err() || io.send(&out, deadline).is_err() {

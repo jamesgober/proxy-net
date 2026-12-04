@@ -7,7 +7,7 @@
 //!
 //! ## Status
 //!
-//! `0.7.0`: every feature planned for 1.0 is in, `wss` upstreams included;
+//! `0.8.0`: every feature planned for 1.0 is in, `wss` upstreams included;
 //! the request path is measured against other proxies (`docs/PERFORMANCE.md`)
 //! and every threat in the model has an attack test (`docs/SECURITY.md`).
 //! With the default features, `proxy_net::proxy`
@@ -99,8 +99,8 @@ pub use config::{
 pub use endpoint::{DEFAULT_MAX_CONNECTIONS, Endpoint, EndpointAddr};
 pub use error::{ConfigError, ConfigItem, ConfigReason, EndpointErrorKind, ForwardError};
 pub use pool::{
-    Balance, CheckKind, HashKey, HealthCheck, MAX_ENDPOINTS, Outlier, Pool, PoolConfig, PoolLimits,
-    Retry, Timeouts,
+    Balance, CheckKind, HashKey, HealthCheck, MAX_CHECK_HEADERS, MAX_ENDPOINTS, Outlier, Pool,
+    PoolConfig, PoolLimits, Retry, Timeouts,
 };
 pub use rewrite::{FORWARDING_SET, HeaderRule, HostHeader, PathCheck, PathPolicy};
 pub use route::Route;

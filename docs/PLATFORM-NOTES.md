@@ -16,7 +16,7 @@
 
 > What differs between operating systems when running proxy-net, what the
 > transport and the inbound engine underneath imply for a proxy, and what each
-> build needs. Version `0.7.0`, with the changes coming in `0.8.0` marked (0.8). The transport's own notes are net-io's
+> build needs. Version `0.8.0`; what changed in 0.8 is marked (0.8). The transport's own notes are net-io's
 > `docs/PLATFORM-NOTES.md`, and the inbound engine's are serve-net's
 > `docs/PLATFORM-NOTES.md` and `docs/DEPLOYMENT.md`; this file says what in
 > them matters for a proxy. How to run one is in
@@ -164,6 +164,23 @@
   loopback connection waited 4 minutes in `TIME_WAIT` (D-071). For a proxy
   and its upstreams on one Windows host, keep connection reuse on, and expect
   a pool with the PROXY protocol (no reuse) to churn ports.
+- **A refused connect takes 2 s.** Windows retries a SYN that a closed port
+  answered with a reset, so a connect to a stopped upstream fails after about
+  2 s (2.05 s measured on loopback), where Linux fails at once. Requests that
+  picked the endpoint before its health check failed wait that long before
+  they retry elsewhere (0.8, `tests/deployment.rs`). A connect timeout under
+  2 s (`Timeouts::connect`, default 5 s) ends the wait sooner: a connect
+  timeout is retried like a refusal. Size it above the slowest healthy
+  connect, or healthy endpoints get retried too.
+- **An overloaded host starves the checker.** Active checks run in turn on
+  one thread. On a 4-vCPU Windows runner saturated by a debug build of the
+  deployment test, that thread went 1.2 s without finishing a check, and
+  single checks took 3.2 s and 5.2 s against a 250 ms timeout while the
+  origins answered within a millisecond of receiving them: healthy endpoints
+  failed checks, and the pool fell below its panic threshold. Linux and macOS
+  runners under the same test did not show it. Keep CPU headroom on a proxy
+  host, and `fall` at 2 or more so one late check does not take an endpoint
+  out (0.8, D-087's `Observer::health_checked` shows each check's time).
 - **What the soak saw.** The 24-hour Windows soak passed (524 million
   requests, none stuck, no unexpected status, live heap growth 6.2% over the
   second half) with 107 connects refused by the load generator's own port

@@ -57,6 +57,13 @@ pub trait Observer: Send + Sync + 'static {
         let _ = exchange;
     }
 
+    /// An active health check of `endpoint` ended: whether it passed, and
+    /// how long it took, connect included (0.8). Called on the health
+    /// checker's thread, which runs every check in turn.
+    fn health_checked(&self, pool: &str, endpoint: &EndpointAddr, passed: bool, took: Duration) {
+        let _ = (pool, endpoint, passed, took);
+    }
+
     /// An endpoint's health changed.
     fn health_changed(
         &self,

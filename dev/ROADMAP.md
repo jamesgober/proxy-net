@@ -71,14 +71,15 @@
 - [x] serve-net 0.8.3 fixes G-16: proxy-net moved to it and the two pipelined bridge tests run again (D-072).
 
 ## v0.8.0 - Alpha
-- [ ] A gateway deployment uses proxy-net for its proxy and load-balancer roles end to end. On 2026-12-04 the deployment in view is an origin with nothing to forward, so 0.8.0 waits for one that has (D-078).
+- [x] A deployment end to end over real sockets, run by CI on Linux and Windows: the proxy behind a trusted front end, in front of serve-net origins behind a strict trusted-proxy ingress, with nodes failing checks, replaced, drained and stopped under steady traffic, and no request failing (`tests/deployment.rs`, D-084). It found and fixed a kept connection closed before answering that was not retried (D-085) and health checks that a strict origin refused (`HealthCheck::header`, D-086). This replaces waiting on a gateway deployment (D-078); a real one moves to 1.0.
 - [x] `docs/OPERATIONS.md`, `docs/PLATFORM-NOTES.md`.
 - [x] serve-net 0.10.1: one http-net in the build, and a response's declared length sent as a length (G-5; D-077).
 - [x] Found while writing the operations guide, and fixed: a discovered name was not held to T-20's address refusal (D-079); `serve_with` could not trust a front end (`Inbound::ingress`, D-080); `Limits::max_exchanges` was not enforced (D-081); a drain outlived the endpoint's removal (D-082).
 - [x] An upstream WebSocket close reaches the client at once (G-14, D-083).
 
 ## v0.9.0 - Beta
+- [ ] A check that returns long after its own deadline is evidence that the proxy's host starved the checker, not that the endpoint failed (seen on Windows CI: checks of 3.2 s and 5.2 s against a 250 ms timeout while the origins answered at once; `docs/PLATFORM-NOTES.md`). Decide whether such a check counts as no result instead of a failure, with a test that starves the checker; passive health still sees an endpoint that really fails.
 - [ ] API frozen except for simplicity fixes; a 72-hour soak; an adversarial review with every finding fixed test-first.
 
 ## v1.0.0 - Stable
-- [ ] The full audit and `docs/STABILITY-1.0.md`; a deployment in front of other servers used the API end to end.
+- [ ] The full audit and `docs/STABILITY-1.0.md`; a deployment in front of other servers used the API end to end (a gateway using proxy-net for its proxy and load-balancer roles, moved from 0.8 by D-084).

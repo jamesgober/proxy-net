@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.7.0`, with the changes coming in `0.8.0` marked (0.8). Every default and cost here comes from
+> status means. Version `0.8.0`; what changed in 0.8 is marked (0.8). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.
@@ -265,6 +265,17 @@ client. A failure while connecting is retried for any method whose body is
 held, since the request never left the proxy (D-034). A timeout after the
 request was sent is never retried (D-028).
 
+- **A kept connection closed before answering** is a reset and is retried
+  under these rules (0.8, D-085). This is the keep-alive race: the proxy reuses
+  a pooled connection just as the upstream closes it, as an upstream does when
+  it drains or its idle timeout runs out. A head cut short is a malformed
+  response and is not retried.
+- **Size the budget to a node's share of traffic.** When a node stops, every
+  request on it fails at once and retries together. The default lets
+  max(3, 20% of the requests in flight) retry at once; past that a request
+  gets its 502. With few requests in flight per node and many clients, raise
+  `min`: the deployment test sets it to its 8 clients (`tests/deployment.rs`).
+
 ---
 
 ## Health checks and ejection
@@ -284,6 +295,13 @@ Passive health is always on; active checks are per pool.
 | `expect_status` | 200..=399 | within 100..=599 |
 | `expect_body` | none | 1 to 4,096 bytes, looked for in the first 4 KiB |
 | `host` | the endpoint's server name | a host or host:port |
+| `header(name, value)` (0.8) | none | up to 8 fields; no framing, hop-by-hop, `Host`, or `Via` |
+
+An origin behind a trusted-proxy ingress refuses a request that names no
+client, and a health check names none unless told to, so the endpoint never
+becomes healthy. Name the proxy itself:
+`HealthCheck::http("/health").header("x-forwarded-for", "127.0.0.1")`, with
+the address the origin trusts (D-086).
 
 `Outlier` (passive health from real traffic, set with `Pool::outlier`):
 
@@ -614,6 +632,7 @@ or hand off to a channel.
 | `response_head(endpoint, status, waited)` | the response head arrived |
 | `finished(&Finished)` | an exchange ended (each exactly once): route, pool, endpoint, status, failure class, attempts, bytes up and down, time taken |
 | `health_changed(pool, endpoint, from, to)` | an endpoint's health changed |
+| `health_checked(pool, endpoint, passed, took)` (0.8) | an active check ended, with its result and how long it took |
 | `refused(class)` | a request was refused before forwarding |
 | `desync(endpoint, leftover)` | an upstream left bytes after a complete response |
 | `response_outlier(route, bytes, mean)` | a response far larger than the route's usual |

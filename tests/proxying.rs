@@ -211,6 +211,42 @@ fn test_behind_a_trusted_front_end_the_client_is_the_one_it_names() {
 }
 
 #[test]
+fn test_a_kept_connection_closed_before_answering_is_retried() {
+    // D-085: an upstream that closes a kept connection as the next request
+    // arrives sends no response byte, so the request is retried on a fresh
+    // connection instead of failing as a malformed response.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let up = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                for answered in [true, false] {
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match s.read(&mut b) {
+                            Ok(1) => head.push(b[0]),
+                            _ => return,
+                        }
+                    }
+                    if answered {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                }
+            });
+        }
+    });
+    let (_p, addr) = serve(ProxyBuilder::new().pool("app", Pool::new([up.to_string()])));
+    for _ in 0..4 {
+        let answer = get(addr, "/");
+        assert_eq!(status(&answer), 200, "{answer}");
+        assert_eq!(body(&answer), "ok");
+    }
+}
+
+#[test]
 fn test_small_and_large_bodies_reach_the_upstream() {
     let (_up, up) = echo_upstream();
     let (_p, addr) = serve(ProxyBuilder::new().pool("app", Pool::new([up.to_string()])));
