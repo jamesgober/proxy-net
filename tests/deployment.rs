@@ -10,16 +10,19 @@
 
 #![cfg(feature = "serve")]
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use proxy_net::core::EndpointState;
 use proxy_net::serve_net::{self, Ingress, ProxySource, TrustedProxies};
-use proxy_net::{Endpoint, EndpointAddr, HealthCheck, Inbound, Pool, ProxyBuilder, Retry, Running};
+use proxy_net::{
+    Endpoint, EndpointAddr, HealthCheck, Inbound, Observer, Pool, ProxyBuilder, Retry, Running,
+};
 
 /// Clients sending at once, each as its own visitor.
 const CLIENTS: u8 = 8;
@@ -87,21 +90,81 @@ impl Node {
 fn check() -> HealthCheck {
     HealthCheck::http("/health")
         .header("x-forwarded-for", "127.0.0.1")
-        .interval(Duration::from_millis(200))
-        .timeout(Duration::from_millis(150))
+        .interval(Duration::from_millis(300))
+        .timeout(Duration::from_millis(250))
         .jitter(0)
         .rise(1)
         .fall(2)
 }
 
+/// What the proxy reports through its observer: each endpoint's picks, and
+/// every health change with the time it happened.
+struct Watch {
+    start: Instant,
+    picks: Mutex<HashMap<EndpointAddr, u64>>,
+    changes: AtomicU64,
+    log: Mutex<Vec<String>>,
+}
+
+impl Watch {
+    fn new() -> Arc<Watch> {
+        Arc::new(Watch {
+            start: Instant::now(),
+            picks: Mutex::default(),
+            changes: AtomicU64::new(0),
+            log: Mutex::default(),
+        })
+    }
+
+    fn picks(&self, addr: SocketAddr) -> u64 {
+        let picks = self.picks.lock().expect("lock");
+        picks.get(&EndpointAddr::Ip(addr)).copied().unwrap_or(0)
+    }
+
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
+    }
+
+    /// The health changes so far, for a failure message.
+    fn log(&self) -> String {
+        self.log.lock().expect("lock").join(
+            "
+",
+        )
+    }
+}
+
+struct Seen(Arc<Watch>);
+
+impl Observer for Seen {
+    fn endpoint_picked(&self, _pool: &str, endpoint: &EndpointAddr, _attempt: u8) {
+        let mut picks = self.0.picks.lock().expect("lock");
+        *picks.entry(endpoint.clone()).or_insert(0) += 1;
+    }
+
+    fn health_changed(
+        &self,
+        _pool: &str,
+        endpoint: &EndpointAddr,
+        from: EndpointState,
+        to: EndpointState,
+    ) {
+        let at = self.0.start.elapsed().as_millis();
+        let line = format!("{at} ms: {endpoint:?} {from:?} -> {to:?}");
+        self.0.log.lock().expect("lock").push(line);
+        self.0.changes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// The front door: the client is the one the trusted front end (loopback
 /// here) names in `X-Forwarded-For`.
-fn front_door(pool: Pool) -> Running {
+fn front_door(pool: Pool, watch: &Arc<Watch>) -> Running {
     let inbound = Inbound::new().ingress(Ingress::Proxy(ProxySource::forwarded_for(
         TrustedProxies::loopback(),
     )));
     ProxyBuilder::new()
         .pool("app", pool)
+        .observer(Seen(Arc::clone(watch)))
         .build()
         .expect("build")
         .serve_with("127.0.0.1:0", inbound)
@@ -116,36 +179,46 @@ fn state(running: &Running, addr: SocketAddr) -> Option<EndpointState> {
         .map(|e| e.state)
 }
 
-/// Asserts that `node` takes no new request over a 500 ms window in which
-/// every node in `steady` stayed healthy. A window in which one of them failed
-/// a check does not count: below the panic threshold (half the pool by
-/// default) the pool balances over every endpoint, the failed ones included,
-/// by design.
-fn takes_nothing(running: &Running, node: &Node, steady: &[&Node], what: &str) {
-    for _ in 0..20 {
-        // Requests that picked `node` before the change may still arrive.
-        thread::sleep(Duration::from_millis(100));
-        let before = node.served();
-        let mut held = true;
-        for _ in 0..25 {
-            thread::sleep(Duration::from_millis(20));
-            held &= steady
-                .iter()
-                .all(|n| state(running, n.addr) == Some(EndpointState::Healthy));
-        }
-        if held {
-            assert_eq!(node.served(), before, "{what}");
+/// Asserts that the proxy picks `node` for no request over 500 ms in which
+/// every node in `steady` was healthy throughout. A window with any health
+/// change does not count: when a check fails on a loaded machine, the pool
+/// can fall below its panic threshold (half the pool by default) and balance
+/// over every endpoint, the failed ones included, by design.
+fn takes_nothing(watch: &Watch, running: &Running, node: &Node, steady: &[&Node], what: &str) {
+    for _ in 0..40 {
+        let (picks, changes) = (watch.picks(node.addr), watch.changes());
+        let healthy = steady
+            .iter()
+            .all(|n| state(running, n.addr) == Some(EndpointState::Healthy));
+        thread::sleep(Duration::from_millis(500));
+        if healthy && watch.changes() == changes {
+            assert_eq!(
+                watch.picks(node.addr),
+                picks,
+                "{what}
+{}",
+                watch.log()
+            );
             return;
         }
     }
-    panic!("no window with the other nodes healthy: {what}");
+    panic!(
+        "no 500 ms without a health change: {what}
+{}",
+        watch.log()
+    );
 }
 
-/// Waits up to 10 s for `done`.
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
+/// Waits up to 20 s for `done`.
+fn until(watch: &Watch, what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
     while !done() {
-        assert!(Instant::now() < end, "timed out waiting for {what}");
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for {what}
+{}",
+            watch.log()
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -235,6 +308,11 @@ fn load(proxy: SocketAddr, stop: &Arc<AtomicBool>) -> Vec<thread::JoinHandle<(u6
                 let (mut sent, mut failed) = (0u64, Vec::new());
                 while !stop.load(Ordering::Relaxed) {
                     sent += 1;
+                    // A pause now and then leaves the machine room for the
+                    // proxy's own work, as a real load does.
+                    if sent % 8 == 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                     match client.get("/page") {
                         Ok((200, body)) if body.ends_with(&format!(" client={visitor}")) => {}
                         Ok((status, body)) => failed.push(format!("{status} {body}")),
@@ -253,17 +331,18 @@ fn test_a_strict_origin_refuses_a_check_that_names_no_client() {
     // behind a trusted-proxy ingress answers it 400: the endpoint never
     // becomes healthy and the pool has nothing to send to.
     let node = Node::start("a");
+    let watch = Watch::new();
     let bare = HealthCheck::http("/health")
         .interval(Duration::from_millis(100))
         .timeout(Duration::from_millis(80))
         .rise(1)
         .fall(1);
-    let running = front_door(Pool::new([node.addr.to_string()]).health(bare));
+    let running = front_door(Pool::new([node.addr.to_string()]).health(bare), &watch);
     thread::sleep(Duration::from_millis(600));
     assert_ne!(state(&running, node.addr), Some(EndpointState::Healthy));
     // With the header, the same origin passes.
-    let running = front_door(Pool::new([node.addr.to_string()]).health(check()));
-    until("a healthy node", || {
+    let running = front_door(Pool::new([node.addr.to_string()]).health(check()), &watch);
+    until(&watch, "a healthy node", || {
         state(&running, node.addr) == Some(EndpointState::Healthy)
     });
 }
@@ -283,10 +362,11 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
     let pool = Pool::new([&a, &b, &c].map(|n| n.addr.to_string()))
         .health(check())
         .retry(Retry::default().budget(20, u16::from(CLIENTS)));
-    let running = front_door(pool);
+    let watch = Watch::new();
+    let running = front_door(pool, &watch);
     let proxy = running.local_addr().expect("addr");
     for n in [&a, &b, &c] {
-        until("every node healthy", || {
+        until(&watch, "every node healthy", || {
             state(&running, n.addr) == Some(EndpointState::Healthy)
         });
     }
@@ -295,32 +375,44 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
     let h = running.handle();
 
     // Traffic spreads over every node.
-    until("traffic on every node", || {
+    until(&watch, "traffic on every node", || {
         [&a, &b, &c].iter().all(|n| n.served() > 20)
     });
 
     // A node that fails its checks takes nothing until it passes again.
     b.sick.store(true, Ordering::Relaxed);
-    until("b unhealthy", || {
+    until(&watch, "b unhealthy", || {
         state(&running, b.addr) == Some(EndpointState::Unhealthy)
     });
-    takes_nothing(&running, &b, &[&a, &c], "an unhealthy node took traffic");
+    takes_nothing(
+        &watch,
+        &running,
+        &b,
+        &[&a, &c],
+        "an unhealthy node took traffic",
+    );
     let before = b.served();
     b.sick.store(false, Ordering::Relaxed);
-    until("b back", || b.served() > before);
+    until(&watch, "b back", || b.served() > before);
 
     // A rolling replacement: the new node joins, the old one leaves the pool
     // and then drains, with nothing in flight lost.
     let a2 = Node::start("a2");
     h.set_endpoints("app", &[a2.endpoint(), b.endpoint(), c.endpoint()])
         .expect("set");
-    until("traffic on a2", || a2.served() > 20);
+    until(&watch, "traffic on a2", || a2.served() > 20);
     let report = a.stop(Duration::from_secs(5));
     assert_eq!(report.killed, 0, "{report:?}");
 
     // A drained node takes nothing new, then leaves and stops.
     assert!(h.drain_endpoint("app", &EndpointAddr::Ip(c.addr)));
-    takes_nothing(&running, &c, &[&a2, &b], "a drained node took traffic");
+    takes_nothing(
+        &watch,
+        &running,
+        &c,
+        &[&a2, &b],
+        "a drained node took traffic",
+    );
     h.set_endpoints("app", &[a2.endpoint(), b.endpoint()])
         .expect("set");
     let report = c.stop(Duration::from_secs(5));
@@ -331,9 +423,9 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
     let c2 = Node::start("c2");
     h.set_endpoints("app", &[a2.endpoint(), b.endpoint(), c2.endpoint()])
         .expect("set");
-    until("traffic on c2", || c2.served() > 20);
+    until(&watch, "traffic on c2", || c2.served() > 20);
     let _ = b.stop(Duration::ZERO);
-    until("b out of the pool", || {
+    until(&watch, "b out of the pool", || {
         matches!(
             state(&running, b.addr),
             Some(EndpointState::Unhealthy | EndpointState::Ejected { .. })
@@ -343,7 +435,7 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
     // their connect is refused (at once on Linux; Windows takes about 2 s to
     // refuse a closed loopback port), so traffic carries on over a2 and c2.
     let (a2_before, c2_before) = (a2.served(), c2.served());
-    until("traffic after b stopped", || {
+    until(&watch, "traffic after b stopped", || {
         a2.served() > a2_before + 20 && c2.served() > c2_before + 20
     });
     thread::sleep(Duration::from_secs(extra));

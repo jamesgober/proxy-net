@@ -90,12 +90,15 @@ fn serve(builder: ProxyBuilder) -> (Running, SocketAddr) {
 }
 
 /// Sends `request` on a new connection and returns everything until the
-/// proxy closes it (or 5 s pass).
+/// proxy closes it (or 5 s pass). The write may fail: the proxy can refuse an
+/// oversized request and close before the client has sent all of it, which
+/// macOS reports to the writer as a reset; the answer (or none) is what the
+/// tests judge.
 fn send(addr: SocketAddr, request: &[u8]) -> String {
     let mut s = TcpStream::connect(addr).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("timeout");
-    s.write_all(request).expect("write");
+    let _ = s.write_all(request);
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
     String::from_utf8_lossy(&out).into_owned()
