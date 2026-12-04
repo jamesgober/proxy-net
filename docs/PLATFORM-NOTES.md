@@ -172,6 +172,15 @@
   2 s (`Timeouts::connect`, default 5 s) ends the wait sooner: a connect
   timeout is retried like a refusal. Size it above the slowest healthy
   connect, or healthy endpoints get retried too.
+- **An overloaded host starves the checker.** Active checks run in turn on
+  one thread. On a 4-vCPU Windows runner saturated by a debug build of the
+  deployment test, that thread went 1.2 s without finishing a check, and
+  single checks took 3.2 s and 5.2 s against a 250 ms timeout while the
+  origins answered within a millisecond of receiving them: healthy endpoints
+  failed checks, and the pool fell below its panic threshold. Linux and macOS
+  runners under the same test did not show it. Keep CPU headroom on a proxy
+  host, and `fall` at 2 or more so one late check does not take an endpoint
+  out (0.8, D-087's `Observer::health_checked` shows each check's time).
 - **What the soak saw.** The 24-hour Windows soak passed (524 million
   requests, none stuck, no unexpected status, live heap growth 6.2% over the
   second half) with 107 connects refused by the load generator's own port

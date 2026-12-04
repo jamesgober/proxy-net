@@ -322,11 +322,13 @@ fn load(proxy: SocketAddr, stop: &Arc<AtomicBool>) -> Vec<thread::JoinHandle<(u6
                 let (mut sent, mut failed) = (0u64, Vec::new());
                 while !stop.load(Ordering::Relaxed) {
                     sent += 1;
-                    // A pause now and then leaves the machine room for the
-                    // proxy's own work, as a real load does.
-                    if sent % 8 == 0 {
-                        thread::sleep(Duration::from_millis(1));
-                    }
+                    // A pause after each request leaves the machine room for
+                    // the proxy's own threads. This test is about behaviour
+                    // under live changes, not throughput: a debug build that
+                    // saturates a 4-vCPU Windows runner starved the health
+                    // checker for seconds (checks of 3.2 s and 5.2 s against a
+                    // 250 ms timeout), as any overloaded host would.
+                    thread::sleep(Duration::from_millis(1));
                     match client.get("/page") {
                         Ok((200, body)) if body.ends_with(&format!(" client={visitor}")) => {}
                         Ok((status, body)) => failed.push(format!("{status} {body}")),

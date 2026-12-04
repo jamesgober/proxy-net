@@ -78,7 +78,7 @@
 - [x] An upstream WebSocket close reaches the client at once (G-14, D-083).
 
 ## v0.9.0 - Beta
-- [ ] Find what quieted the health checker once on Windows CI. In one of eight debug test jobs on `windows-latest`, under the deployment test's load, no health change happened for 6 s and then for 20 s while a new endpoint stayed unhealthy, as if the checker had stopped running checks. Not reproduced in about 50 local runs, on one and two cores included, nor in the release deployment jobs. `Observer::health_checked` (D-087) and the test's failure log now give every check's duration beside the checks each origin answered, so the next occurrence says whether a check overran its deadline or the checker stopped. Kept open, not deferred without cause: there is nothing yet to fix, and the checker code is unchanged since 0.7.
+- [ ] A check that returns long after its own deadline is evidence that the proxy's host starved the checker, not that the endpoint failed (seen on Windows CI: checks of 3.2 s and 5.2 s against a 250 ms timeout while the origins answered at once; `docs/PLATFORM-NOTES.md`). Decide whether such a check counts as no result instead of a failure, with a test that starves the checker; passive health still sees an endpoint that really fails.
 - [ ] API frozen except for simplicity fixes; a 72-hour soak; an adversarial review with every finding fixed test-first.
 
 ## v1.0.0 - Stable
