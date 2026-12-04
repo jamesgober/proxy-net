@@ -200,6 +200,9 @@ fn state(running: &Running, addr: SocketAddr) -> Option<EndpointState> {
 /// over every endpoint, the failed ones included, by design.
 fn takes_nothing(watch: &Watch, running: &Running, node: &Node, steady: &[&Node], what: &str) {
     for _ in 0..40 {
+        // A pick decided just before the change can reach the observer just
+        // after it; let those land first.
+        thread::sleep(Duration::from_millis(100));
         let (picks, changes) = (watch.picks(node.addr), watch.changes());
         let healthy = steady
             .iter()
