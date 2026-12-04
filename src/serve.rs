@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::vec::Vec;
 
@@ -15,7 +16,9 @@ use serve_net::{
 use crate::client::forward::{Failure, Forward, RequestParts};
 use crate::client::runtime::{Runtime, Shared};
 use crate::config::ProxyBuilder;
-use crate::core::{BodyFacts, ErrorClass, RefusalKind, RouteMatch, check_request, detect_loop};
+use crate::core::{
+    BodyFacts, ErrorClass, LimitKind, RefusalKind, RouteMatch, check_request, detect_loop,
+};
 use crate::observe::Counters;
 use crate::pool::{HashKey, Pool};
 use crate::proxy::ProxyError;
@@ -91,7 +94,7 @@ impl Running {
         report
     }
 
-    /// Runs until the server stops (a signal, or a drain from elsewhere).
+    /// Runs until the server stops.
     pub fn wait(self) -> serve_net::DrainReport {
         let Running { server, proxy } = self;
         let report = server.wait();
@@ -173,7 +176,7 @@ impl Proxy {
             return Err(ProxyError::Inbound("workers must be 1 or more"));
         }
         let server = Server::builder()
-            .listener(ListenerSpec::tcp("proxy", listen))
+            .listener(ListenerSpec::tcp("proxy", listen).ingress(inbound.ingress))
             .workers(Workers::blocking(inbound.workers))
             .limits(limits)
             .transport_limits(transport)
@@ -200,17 +203,31 @@ impl Proxy {
 /// few addresses: raise it to what each of those addresses carries, or the
 /// connections above it are closed as they arrive.
 ///
+/// Behind one, also say whom to believe with [`Inbound::ingress`]: the
+/// client is then the address the trusted front end names, which the
+/// forwarding headers and append mode use, instead of the front end itself.
+///
 /// ```
+/// use proxy_net::serve_net::{Ingress, ProxySource, TrustedProxies};
+///
 /// let inbound = proxy_net::Inbound::new().workers(512).max_per_source(64);
 /// assert_eq!(inbound.workers_value(), 512);
 /// assert_eq!(proxy_net::Inbound::new().max_per_source_value(), 16);
+///
+/// // Behind a load balancer on 10.0.0.0/24 that sends X-Forwarded-For.
+/// let trusted = TrustedProxies::parse("10.0.0.0/24").expect("a CIDR");
+/// let behind = proxy_net::Inbound::new()
+///     .max_per_source(224)
+///     .ingress(Ingress::Proxy(ProxySource::forwarded_for(trusted)));
+/// # let _ = behind;
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Inbound {
     workers: u16,
     max_per_source: u32,
     max_connections: Option<u32>,
     read_buffer: u32,
+    ingress: serve_net::Ingress,
 }
 
 impl Default for Inbound {
@@ -229,7 +246,26 @@ impl Inbound {
             max_per_source: 16,
             max_connections: None,
             read_buffer: DEFAULT_READ_BUFFER,
+            ingress: serve_net::Ingress::Direct,
         }
+    }
+
+    /// How clients reach the listener, and whom to believe about the client
+    /// (0.8; [`serve_net::Ingress::Direct`] by default). Behind a load
+    /// balancer or another proxy, name it: `X-Forwarded-For` or the PROXY
+    /// protocol from the trusted addresses only. A trusted peer that names no
+    /// client is refused. The client named is the one the forwarding headers
+    /// write, and with `Forwarded::append_trusted` the trusted hops are kept.
+    #[must_use]
+    pub fn ingress(mut self, ingress: serve_net::Ingress) -> Inbound {
+        self.ingress = ingress;
+        self
+    }
+
+    /// The ingress set.
+    #[must_use]
+    pub fn ingress_value(&self) -> &serve_net::Ingress {
+        &self.ingress
     }
 
     /// The read buffer each client connection holds, in bytes: a power of
@@ -312,11 +348,16 @@ struct Current {
     seq: serve_net::RequestSeq,
     forward: Forward,
     relaying: bool,
+    /// Gives this exchange's place under `Limits::max_exchanges` back.
+    counters: Arc<Counters>,
+    /// The response body's length, when the upstream declared one.
+    sized: Option<u64>,
     buf: Vec<u8>,
 }
 
 impl Drop for Current {
     fn drop(&mut self) {
+        let _ = self.counters.active.fetch_sub(1, Ordering::Relaxed);
         crate::client::spare::give_bytes(core::mem::take(&mut self.buf));
     }
 }
@@ -567,6 +608,19 @@ impl HttpService for ProxyService {
                 Ok(found) => found,
                 Err(f) => return ProxyService::answer(f, reply),
             };
+            // A place under `Limits::max_exchanges`, given back when
+            // `Current` drops (the exchange ended, or `done` cleared it).
+            let counters = Arc::clone(&self.shared.counters);
+            let max = u64::from(rt.config.limits().max_exchanges_value());
+            if counters.active.fetch_add(1, Ordering::Relaxed) >= max {
+                let _ = counters.active.fetch_sub(1, Ordering::Relaxed);
+                Counters::add(&counters.refused);
+                let failure = Failure {
+                    class: ErrorClass::Limit(LimitKind::Exchanges),
+                    status: Some(503),
+                };
+                return ProxyService::answer(failure, reply);
+            }
             let forward = Forward::new(
                 Arc::clone(&rt),
                 route,
@@ -579,6 +633,8 @@ impl HttpService for ProxyService {
                     seq: env.seq(),
                     forward,
                     relaying: false,
+                    counters,
+                    sized: None,
                     buf: crate::client::spare::bytes(),
                 });
             });
@@ -614,6 +670,7 @@ impl HttpService for ProxyService {
                     return Outcome::Done;
                 }
                 let _ = reply.status(start.status);
+                current.sized = start.body_len;
                 for (name, value) in start.fields.iter() {
                     let _ = reply.header(name, value);
                 }
@@ -630,7 +687,11 @@ impl HttpService for ProxyService {
             current.buf.clear();
             match current.forward.read_body(&mut current.buf, max) {
                 Ok(ended) => {
-                    let _ = reply.stream().send(&current.buf);
+                    let mut stream = match current.sized {
+                        Some(len) => reply.stream_sized(len),
+                        None => reply.stream(),
+                    };
+                    let _ = stream.send(&current.buf);
                     if ended {
                         *slot = None;
                         Outcome::Done

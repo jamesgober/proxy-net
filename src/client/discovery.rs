@@ -169,7 +169,7 @@ impl Pool {
 /// True for addresses discovery never yields without an allowlist naming
 /// them: loopback, link-local (which holds cloud metadata services),
 /// unspecified, multicast, and broadcast.
-fn special(ip: std::net::IpAddr) -> bool {
+pub(crate) fn special(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v) => {
             v.is_loopback()

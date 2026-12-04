@@ -29,6 +29,8 @@ pub enum LimitKind {
     ResponseBody,
     /// The upstream's response head is too large or has too many fields.
     ResponseHead,
+    /// `Limits::max_exchanges` exchanges are in flight (0.8).
+    Exchanges,
 }
 
 /// Why the proxy refused a request before forwarding it.
@@ -109,8 +111,10 @@ impl ErrorClass {
             | ErrorClass::Desync => 502,
             ErrorClass::Timeout(_) => 504,
             ErrorClass::Limit(LimitKind::RequestBody) => 413,
+            ErrorClass::Limit(LimitKind::Exchanges)
+            | ErrorClass::NoEndpoint
+            | ErrorClass::Breaker => 503,
             ErrorClass::Limit(_) => 502,
-            ErrorClass::NoEndpoint | ErrorClass::Breaker => 503,
             ErrorClass::Loop => 508,
             ErrorClass::Refused(RefusalKind::Method) => 405,
             ErrorClass::Refused(RefusalKind::NoRoute | RefusalKind::UnknownHost) => 404,
@@ -170,6 +174,7 @@ impl fmt::Display for ErrorClass {
             ErrorClass::Limit(LimitKind::ResponseHead) => {
                 "the upstream's response head is too large"
             }
+            ErrorClass::Limit(LimitKind::Exchanges) => "the proxy is at capacity",
             ErrorClass::NoEndpoint => "no upstream is available",
             ErrorClass::Breaker => "the upstreams are at capacity",
             ErrorClass::Loop => "loop detected",

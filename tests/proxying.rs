@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use proxy_net::core::EndpointState;
 use proxy_net::{
-    EndpointAddr, HealthCheck, Observer, Pool, ProxyBuilder, Retry, Route, Running, Timeouts,
+    EndpointAddr, HealthCheck, Limits, Observer, Pool, ProxyBuilder, Retry, Route, Running,
+    Timeouts,
 };
 
 /// An upstream that answers with what it received.
@@ -166,6 +167,50 @@ fn test_get_is_forwarded_with_rebuilt_forwarding_headers() {
 }
 
 #[test]
+fn test_behind_a_trusted_front_end_the_client_is_the_one_it_names() {
+    // D-080: with `Inbound::ingress`, the client the forwarding headers
+    // write is the one the trusted front end names, not the front end.
+    use proxy_net::serve_net::{Ingress, ProxySource, TrustedProxies};
+    let (_up, up) = echo_upstream();
+    let behind = || {
+        proxy_net::Inbound::new().ingress(Ingress::Proxy(ProxySource::forwarded_for(
+            TrustedProxies::loopback(),
+        )))
+    };
+    let running = ProxyBuilder::new()
+        .pool("app", Pool::new([up.to_string()]))
+        .build()
+        .expect("build")
+        .serve_with("127.0.0.1:0", behind())
+        .expect("serve");
+    let addr = running.local_addr().expect("addr");
+    let named = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: close\r\n\r\n";
+    let b = body(&send(addr, named));
+    assert!(b.contains("xff=203.0.113.7\n"), "{b}");
+    assert!(b.contains("fwd=for=203.0.113.7;"), "{b}");
+    // A trusted peer that names no client is refused.
+    assert_eq!(status(&get(addr, "/")), 400);
+    // Append mode keeps the client the front end named, then adds the front
+    // end itself as this hop's peer.
+    let running = ProxyBuilder::new()
+        .pool("app", Pool::new([up.to_string()]))
+        .forwarded(proxy_net::Forwarded::x_forwarded().append_trusted())
+        .build()
+        .expect("build")
+        .serve_with("127.0.0.1:0", behind())
+        .expect("serve");
+    let addr = running.local_addr().expect("addr");
+    let b = body(&send(addr, named));
+    assert!(
+        b.contains(
+            "xff=203.0.113.7, 127.0.0.1
+"
+        ),
+        "{b}"
+    );
+}
+
+#[test]
 fn test_small_and_large_bodies_reach_the_upstream() {
     let (_up, up) = echo_upstream();
     let (_p, addr) = serve(ProxyBuilder::new().pool("app", Pool::new([up.to_string()])));
@@ -196,6 +241,94 @@ fn test_large_response_is_streamed_whole() {
     let answer = get(addr, "/big");
     assert_eq!(status(&answer), 200);
     assert_eq!(body(&answer).len(), 2 * 1024 * 1024);
+}
+
+#[test]
+fn test_a_known_length_reaches_the_client_as_a_length() {
+    // G-5, closed by serve-net 0.10: the length the upstream declared is the
+    // length the client is sent; a chunked upstream stays chunked; an
+    // upstream that sends less than it declared never looks whole.
+    let up = raw_upstream(|path| match path {
+        "/len" => Some(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec()),
+        "/chunked" => Some(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .to_vec(),
+        ),
+        "/short" => Some(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".to_vec()),
+        _ => None,
+    });
+    let (_p, addr) = serve(ProxyBuilder::new().pool("app", Pool::new([up.to_string()])));
+    let head = |answer: &str| answer[..answer.find("\r\n\r\n").unwrap_or(0)].to_ascii_lowercase();
+
+    let answer = get(addr, "/len");
+    assert_eq!(status(&answer), 200, "{answer}");
+    assert!(head(&answer).contains("content-length: 5"), "{answer}");
+    assert!(!head(&answer).contains("transfer-encoding"), "{answer}");
+    assert_eq!(body(&answer), "hello");
+
+    let answer = get(addr, "/chunked");
+    assert_eq!(status(&answer), 200, "{answer}");
+    assert!(
+        head(&answer).contains("transfer-encoding: chunked"),
+        "{answer}"
+    );
+    assert_eq!(body(&answer), "hello");
+
+    let answer = get(addr, "/short");
+    assert!(head(&answer).contains("content-length: 10"), "{answer}");
+    assert!(body(&answer).len() < 10, "{answer}");
+}
+
+#[test]
+fn test_max_exchanges_refuses_past_the_limit_and_gives_places_back() {
+    // An upstream that takes 600 ms to answer, so the first exchange is in
+    // flight while the second arrives.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let up = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(1) => head.push(b[0]),
+                        _ => return,
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            });
+        }
+    });
+    let (p, addr) = serve(
+        ProxyBuilder::new()
+            .pool("app", Pool::new([up.to_string()]))
+            .limits(Limits::default().max_exchanges(1)),
+    );
+    let first = std::thread::spawn(move || get(addr, "/slow"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while p.handle().stats().active == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(p.handle().stats().active, 1);
+    let second = get(addr, "/second");
+    assert_eq!(status(&second), 503, "{second}");
+    assert!(
+        second.to_ascii_lowercase().contains("retry-after: 1"),
+        "{second}"
+    );
+    let first = first.join().expect("first");
+    assert_eq!(status(&first), 200, "{first}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while p.handle().stats().active != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(p.handle().stats().active, 0, "the place was given back");
+    assert_eq!(status(&get(addr, "/third")), 200);
 }
 
 #[derive(Default)]

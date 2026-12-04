@@ -27,13 +27,15 @@
 - [Architecture](./ARCHITECTURE.md): the layers, the threads, how a request moves through the proxy, and how live changes swap the running state.
 - [Security](./SECURITY.md): the threat model, every threat with its defence and its test, where proxy-net is stricter than the RFCs, the settings that matter, and the hardening record.
 - [Performance](./PERFORMANCE.md): proxy-net against nginx, HAProxy, and Envoy, allocations per request, the core's hot paths, and how each was measured.
+- [Operations](./OPERATIONS.md): how to run proxy-net in production, with the listener, workers and limits, live changes, draining and restarts, health, discovery, upstream protocols, forwarding headers, what to watch, and what each error status means.
+- [Platform notes](./PLATFORM-NOTES.md): what differs on Linux, macOS, FreeBSD, and Windows, what each build needs, and the `no_std` core.
 - [Release notes](./release/): one file per release.
 - [Changelog](../CHANGELOG.md)
 - [Plan](../dev/PLAN.md): the design, the threats and their defences, the decision log.
 - [Roadmap](../dev/ROADMAP.md): what each version delivers, with its exit criteria.
 - [Directives](../dev/DIRECTIVES.md): the engineering standards and the definition of done.
 
-The operations and platform guides arrive with 0.8, and `STABILITY-1.0.md` with 1.0.
+`STABILITY-1.0.md` arrives with 1.0.
 
 ## Help
 

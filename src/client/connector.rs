@@ -1,7 +1,9 @@
 //! The transport seam: how the proxy reaches an endpoint.
 
 use std::boxed::Box;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
+use std::vec::Vec;
 
 use net_io::{ConnectOptions, MinRate, NetError, Phase, TcpConnection};
 
@@ -72,6 +74,7 @@ pub trait Connector: Send + Sync + 'static {
 #[derive(Clone, Debug)]
 pub struct TcpConnector {
     limits: net_io::Limits,
+    guard_names: bool,
 }
 
 /// Phase timeouts long enough that the per-call deadline always decides.
@@ -89,8 +92,33 @@ impl TcpConnector {
             .min_rate(MinRate::off())
             .build()
             .unwrap_or_default();
-        TcpConnector { limits }
+        TcpConnector {
+            limits,
+            guard_names: false,
+        }
     }
+
+    /// A connector that resolves a name itself and dials only the addresses
+    /// discovery would keep without an allowlist (D-079).
+    pub(crate) fn guarding_names(mut self) -> TcpConnector {
+        self.guard_names = true;
+        self
+    }
+}
+
+/// The addresses of `host:port` that discovery would keep without an
+/// allowlist: no loopback, link-local, unspecified, multicast, or broadcast
+/// address. Resolved with the system resolver, as net-io resolves.
+pub(crate) fn guarded_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, ErrorClass> {
+    let kept: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| ErrorClass::Connect)?
+        .filter(|a| !super::discovery::special(a.ip()))
+        .collect();
+    if kept.is_empty() {
+        return Err(ErrorClass::Connect);
+    }
+    Ok(kept)
 }
 
 impl Default for TcpConnector {
@@ -123,6 +151,9 @@ impl TcpConnector {
             .limits(self.limits.clone());
         let conn = match endpoint {
             EndpointAddr::Ip(addr) => TcpConnection::connect_with(*addr, options),
+            EndpointAddr::Name { host, port } if self.guard_names => {
+                TcpConnection::connect_with(&guarded_addrs(host, *port)?[..], options)
+            }
             EndpointAddr::Name { host, port } => TcpConnection::connect_host(host, *port, options),
         }
         .map_err(|e| connect_class(&e))?;

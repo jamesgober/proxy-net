@@ -3,7 +3,7 @@
 //! the active health checker.
 
 pub(crate) mod checker;
-mod connector;
+pub(crate) mod connector;
 pub(crate) mod discovery;
 pub(crate) mod forward;
 pub(crate) mod pool;

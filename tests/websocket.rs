@@ -107,6 +107,39 @@ fn test_messages_cross_the_bridge_both_ways() {
     ws.close(CloseCode::NORMAL, "done").expect("close");
 }
 
+#[test]
+fn test_an_upstream_close_reaches_the_client_at_once() {
+    // G-14, closed by serve-net 0.9: when the upstream closes, the client
+    // gets the Close with the upstream's code without sending anything more.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let up = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let Ok((mut ws, _)) = blocking::accept_with(stream, &AcceptPolicy::new()) else {
+            return;
+        };
+        let _ = ws.read();
+        let _ = ws.close(CloseCode::new(4001), "bye");
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let (_p, addr) = proxy_to(up);
+    let stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    let hs = ClientHandshake::try_new().expect("handshake");
+    let (mut ws, _) =
+        blocking::connect_with(stream, &addr.to_string(), "/socket", &hs).expect("upgrade");
+    ws.send_text("hello").expect("send");
+    match ws.read() {
+        Ok(Message::Close(Some((code, _)))) => assert_eq!(code, CloseCode::new(4001)),
+        other => panic!("expected the upstream's Close, got {other:?}"),
+    }
+}
+
 /// Sends an upgrade through the proxy by hand and returns the status line.
 fn upgrade_status(addr: SocketAddr) -> String {
     upgrade_status_at(addr, "/socket")

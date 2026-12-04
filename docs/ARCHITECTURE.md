@@ -16,7 +16,7 @@
 
 > How proxy-net is built: the layers, where state lives, which threads run,
 > how one request moves through the proxy, and how a live change replaces
-> the running state without dropping a request. Version `0.6.0`.
+> the running state without dropping a request. Version `0.7.0`.
 
 ## Layers
 

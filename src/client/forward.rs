@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use std::vec::Vec;
 
-use http_net::{ClientConn, ClientEvent, Request};
+use http_net::{BodyFraming, ClientConn, ClientEvent, Request};
 
 use super::pool::{Taken, UpstreamConn};
 use super::runtime::Runtime;
@@ -118,6 +118,7 @@ impl FieldSource for HeadFields<'_, '_> {
 
 /// The start of the response the client will get.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ResponseStart {
     /// The status.
     pub status: u16,
@@ -125,6 +126,9 @@ pub struct ResponseStart {
     pub fields: FieldList,
     /// False for responses that carry no body (`HEAD`, 204, 304).
     pub has_body: bool,
+    /// The body's length, when the upstream framed it with `Content-Length`
+    /// (0.8). The client is sent the same length rather than chunks.
+    pub body_len: Option<u64>,
 }
 
 /// Why an exchange failed.
@@ -668,10 +672,16 @@ impl Forward {
                         return Err(c);
                     }
                     list.remove("date");
+                    let has_body = !(head_request || status == 204 || status == 304);
+                    let body_len = match head.framing() {
+                        BodyFraming::Length(n) if has_body => Some(n),
+                        _ => None,
+                    };
                     self.head = Some(ResponseStart {
                         status,
                         fields: list,
-                        has_body: !(head_request || status == 204 || status == 304),
+                        has_body,
+                        body_len,
                     });
                     return Ok(status);
                 }
