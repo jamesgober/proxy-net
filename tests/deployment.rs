@@ -38,7 +38,9 @@ struct Node {
 impl Node {
     /// An origin behind a proxy on loopback, answering with its name and the
     /// client serve-net resolved; `/health` answers 503 while `sick` is set.
-    fn start(name: &'static str) -> Node {
+    /// Every check it answers goes into `watch`'s log.
+    fn start(name: &'static str, watch: &Arc<Watch>) -> Node {
+        let watch = Arc::clone(watch);
         let sick = Arc::new(AtomicBool::new(false));
         let served = Arc::new(AtomicU64::new(0));
         let (is_sick, count) = (Arc::clone(&sick), Arc::clone(&served));
@@ -54,6 +56,7 @@ impl Node {
                     200
                 };
                 reply.text(code, &format!("client={client}"));
+                watch.note(&format!("{name} answered a check {code}"));
                 return;
             }
             count.fetch_add(1, Ordering::Relaxed);
@@ -125,7 +128,15 @@ impl Watch {
         self.changes.load(Ordering::SeqCst)
     }
 
-    /// The health changes so far, for a failure message.
+    fn note(&self, what: &str) {
+        let at = self.start.elapsed().as_millis();
+        self.log
+            .lock()
+            .expect("lock")
+            .push(format!("{at} ms: {what}"));
+    }
+
+    /// The health changes and checks so far, for a failure message.
     fn log(&self) -> String {
         self.log.lock().expect("lock").join(
             "
@@ -149,9 +160,7 @@ impl Observer for Seen {
         from: EndpointState,
         to: EndpointState,
     ) {
-        let at = self.0.start.elapsed().as_millis();
-        let line = format!("{at} ms: {endpoint:?} {from:?} -> {to:?}");
-        self.0.log.lock().expect("lock").push(line);
+        self.0.note(&format!("{endpoint:?} {from:?} -> {to:?}"));
         self.0.changes.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -330,8 +339,8 @@ fn test_a_strict_origin_refuses_a_check_that_names_no_client() {
     // Without `HealthCheck::header`, the check names no client and an origin
     // behind a trusted-proxy ingress answers it 400: the endpoint never
     // becomes healthy and the pool has nothing to send to.
-    let node = Node::start("a");
     let watch = Watch::new();
+    let node = Node::start("a", &watch);
     let bare = HealthCheck::http("/health")
         .interval(Duration::from_millis(100))
         .timeout(Duration::from_millis(80))
@@ -353,16 +362,16 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let mut a = Node::start("a");
-    let mut b = Node::start("b");
-    let mut c = Node::start("c");
+    let watch = Watch::new();
+    let mut a = Node::start("a", &watch);
+    let mut b = Node::start("b", &watch);
+    let mut c = Node::start("c", &watch);
     // The default retry budget lets max(3, 20% of the requests in flight)
     // retry at once; when a node stops, every client with a request on it
     // retries together, so the budget is sized to the clients.
     let pool = Pool::new([&a, &b, &c].map(|n| n.addr.to_string()))
         .health(check())
         .retry(Retry::default().budget(20, u16::from(CLIENTS)));
-    let watch = Watch::new();
     let running = front_door(pool, &watch);
     let proxy = running.local_addr().expect("addr");
     for n in [&a, &b, &c] {
@@ -397,7 +406,7 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
 
     // A rolling replacement: the new node joins, the old one leaves the pool
     // and then drains, with nothing in flight lost.
-    let a2 = Node::start("a2");
+    let a2 = Node::start("a2", &watch);
     h.set_endpoints("app", &[a2.endpoint(), b.endpoint(), c.endpoint()])
         .expect("set");
     until(&watch, "traffic on a2", || a2.served() > 20);
@@ -420,7 +429,7 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
 
     // A node that stops without leaving the pool: its requests go to the
     // others, and its checks take it out.
-    let c2 = Node::start("c2");
+    let c2 = Node::start("c2", &watch);
     h.set_endpoints("app", &[a2.endpoint(), b.endpoint(), c2.endpoint()])
         .expect("set");
     until(&watch, "traffic on c2", || c2.served() > 20);
