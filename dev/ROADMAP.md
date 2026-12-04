@@ -79,7 +79,8 @@
 
 ## v0.9.0 - Beta
 - [ ] A check that returns long after its own deadline is evidence that the proxy's host starved the checker, not that the endpoint failed (seen on Windows CI: checks of 3.2 s and 5.2 s against a 250 ms timeout while the origins answered at once; `docs/PLATFORM-NOTES.md`). Decide whether such a check counts as no result instead of a failure, with a test that starves the checker; passive health still sees an endpoint that really fails.
+- [ ] A Unix-socket upstream (D-088): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamRefused` and an observer event, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.
 - [ ] API frozen except for simplicity fixes; a 72-hour soak; an adversarial review with every finding fixed test-first.
 
 ## v1.0.0 - Stable
-- [ ] The full audit and `docs/STABILITY-1.0.md`; a deployment in front of other servers used the API end to end (a gateway using proxy-net for its proxy and load-balancer roles, moved from 0.8 by D-084).
+- [ ] The full audit and `docs/STABILITY-1.0.md`; a deployment in front of other servers used the API end to end (a gateway using proxy-net for its proxy and load-balancer roles, moved from 0.8 by D-084). A gateway needs this role once it runs several nodes; a single-node host needs the Unix-socket upstream first (D-088).
