@@ -32,6 +32,8 @@
   `MAX_CHECK_HEADERS` (8). An origin behind a trusted-proxy ingress refuses a
   check that names no client; `.header("x-forwarded-for", "127.0.0.1")`
   names the proxy.
+- `Observer::health_checked`: each active check's result and how long it
+  took, for watching check latency and the checker itself.
 - `tests/deployment.rs`: the proxy behind a trusted front end, in front of
   serve-net origins, with nodes failing checks, replaced, drained, and
   stopped under steady traffic; no request may fail. CI runs it in release

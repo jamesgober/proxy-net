@@ -262,6 +262,7 @@ for pool in running.handle().health().pools {
 | `response_head(endpoint, status, waited)` | the response head arrived |
 | `finished(&Finished)` | an exchange ended (each exactly once) |
 | `health_changed(pool, endpoint, from, to)` | an endpoint's health changed |
+| `health_checked(pool, endpoint, passed, took)` (0.8) | an active check ended, with its result and how long it took |
 | `refused(class)` | a request was refused before forwarding |
 | `desync(endpoint, leftover)` | an upstream left bytes after a complete response |
 | `response_outlier(route, bytes, mean)` | 0.5: a response far larger than the route's usual (see below) |

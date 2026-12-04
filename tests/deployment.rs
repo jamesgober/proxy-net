@@ -153,6 +153,11 @@ impl Observer for Seen {
         *picks.entry(endpoint.clone()).or_insert(0) += 1;
     }
 
+    fn health_checked(&self, _pool: &str, endpoint: &EndpointAddr, passed: bool, took: Duration) {
+        self.0
+            .note(&format!("check of {endpoint:?}: {passed} in {took:?}"));
+    }
+
     fn health_changed(
         &self,
         _pool: &str,
@@ -354,6 +359,12 @@ fn test_a_strict_origin_refuses_a_check_that_names_no_client() {
     until(&watch, "a healthy node", || {
         state(&running, node.addr) == Some(EndpointState::Healthy)
     });
+    // The observer saw the checks that failed and the one that passed.
+    let log = watch.log();
+    assert!(
+        log.contains(": false in") && log.contains(": true in"),
+        "{log}"
+    );
 }
 
 #[test]
