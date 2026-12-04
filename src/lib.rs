@@ -112,6 +112,10 @@ pub use observe::{Finished, NoObserver, Observer, ProxyStats};
 pub use proxy::{EndpointHealth, HealthSnapshot, PoolHealth, Proxy, ProxyError, ProxyHandle};
 #[cfg(feature = "serve")]
 pub use serve::{Inbound, ProxyService, Running, proxy};
+/// The serve-net proxy-net is built on, for its types ([`Inbound::ingress`],
+/// and mounting [`ProxyService`] on a server of your own).
+#[cfg(feature = "serve")]
+pub use serve_net;
 
 // The README's and the API reference's examples run as doctests, so their
 // claims are checked against the build.

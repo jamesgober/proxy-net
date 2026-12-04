@@ -113,7 +113,7 @@ fn heap_per_exchange(inbound: proxy_net::Inbound) -> i64 {
         .pool("p", proxy_net::Pool::new([up.to_string()]))
         .build()
         .expect("build")
-        .serve_with("127.0.0.1:0", inbound.max_per_source(128))
+        .serve_with("127.0.0.1:0", inbound.clone().max_per_source(128))
         .expect("serve");
     let addr = proxy.local_addr().expect("addr");
 

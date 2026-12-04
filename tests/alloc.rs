@@ -118,9 +118,11 @@ fn exchange(s: &mut TcpStream, count: usize) {
             let n = s.read(&mut buf[filled..]).expect("read");
             assert!(n > 0, "closed");
             filled += n;
-            // serve-net 0.8 sends every streamed reply chunked (gap G-5).
-            if buf[..filled].ends_with(b"\r\n0\r\n\r\n") {
-                break;
+            // The origin's length goes to the client as a length (D-077).
+            if let Some(end) = find_head_end(&buf[..filled]) {
+                if filled >= end + 13 {
+                    break;
+                }
             }
         }
         assert!(buf.starts_with(b"HTTP/1.1 200"));

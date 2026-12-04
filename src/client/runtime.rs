@@ -67,15 +67,21 @@ fn connector_for(
     custom: Option<&Arc<dyn Connector>>,
 ) -> Result<(Arc<dyn Connector>, TlsPart), crate::ConfigError> {
     let tls = match pool.tls() {
-        Some(t) => Some(Arc::new(super::tls::TlsConnector::new(t).map_err(
-            |reason| crate::ConfigError::new(crate::ConfigItem::Pool(pool.name().into()), reason),
-        )?)),
+        Some(t) => {
+            let mut c = super::tls::TlsConnector::new(t).map_err(|reason| {
+                crate::ConfigError::new(crate::ConfigItem::Pool(pool.name().into()), reason)
+            })?;
+            if pool.guards_names() {
+                c = c.guarding_names();
+            }
+            Some(Arc::new(c))
+        }
         None => None,
     };
     let connector: Arc<dyn Connector> = match (custom, &tls) {
         (Some(c), _) => Arc::clone(c),
         (None, Some(t)) => Arc::clone(t) as Arc<dyn Connector>,
-        (None, None) => Arc::new(super::connector::TcpConnector::new()),
+        (None, None) => Arc::new(tcp_for(pool)),
     };
     Ok((connector, tls))
 }
@@ -97,7 +103,18 @@ fn connector_for(
             },
         ));
     }
-    Ok((Arc::new(super::connector::TcpConnector::new()), ()))
+    Ok((Arc::new(tcp_for(pool)), ()))
+}
+
+/// The pool's TCP connector: names checked at each dial when its endpoints
+/// come from discovery with no allowlist (D-079).
+fn tcp_for(pool: &crate::pool::PoolConfig) -> super::connector::TcpConnector {
+    let tcp = super::connector::TcpConnector::new();
+    if pool.guards_names() {
+        tcp.guarding_names()
+    } else {
+        tcp
+    }
 }
 
 impl Runtime {
@@ -334,14 +351,13 @@ impl Shared {
             Some(&old),
             self.listener.get().copied(),
         )?;
-        let drained = self
-            .drained
+        // A drain lasts while the endpoint is configured: one the new
+        // configuration no longer has is forgotten, so adding it back later
+        // starts it fresh (D-082).
+        self.drained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for (pool, addr) in &drained {
-            let _ = mark_drained(&next, pool, addr);
-        }
+            .retain(|(pool, addr)| mark_drained(&next, pool, addr));
         *self.builder.lock().unwrap_or_else(PoisonError::into_inner) = builder;
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
         Ok(())

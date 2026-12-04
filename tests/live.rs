@@ -91,7 +91,7 @@ fn serve(b: ProxyBuilder) -> (Running, SocketAddr) {
     (running, addr)
 }
 
-/// The body of a GET through the proxy (it arrives chunked).
+/// The body of a GET through the proxy (chunked, or with the upstream's length).
 fn get(addr: SocketAddr) -> String {
     let mut s = TcpStream::connect(addr).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5)))
@@ -101,11 +101,18 @@ fn get(addr: SocketAddr) -> String {
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
     let text = String::from_utf8_lossy(&out).into_owned();
+    let chunked = text.split("\r\n\r\n").next().is_some_and(|h| {
+        h.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
     let raw = text
         .split("\r\n\r\n")
         .skip(1)
         .collect::<Vec<_>>()
         .join("\r\n\r\n");
+    if !chunked {
+        return raw;
+    }
     let mut body = String::new();
     let mut r = raw.as_str();
     while let Some(j) = r.find("\r\n") {
@@ -159,6 +166,16 @@ fn test_set_endpoints_and_drain() {
     let nowhere = EndpointAddr::Ip("127.0.0.1:9".parse().expect("addr"));
     assert!(!h.drain_endpoint("app", &nowhere));
     assert!(h.set_endpoints("nope", &[]).is_err());
+    // The drain lasts while `a` is configured; removed and added back, it
+    // starts fresh (D-082).
+    h.set_endpoints("app", &both).expect("set");
+    for _ in 0..4 {
+        assert_eq!(get(addr), "b");
+    }
+    h.set_endpoints("app", &both[1..]).expect("set");
+    h.set_endpoints("app", &both).expect("set");
+    let seen: Vec<String> = (0..4).map(|_| get(addr)).collect();
+    assert!(seen.contains(&"a".to_string()), "{seen:?}");
 }
 
 /// A source that gives `first` until `moved` is set, then `then`.
@@ -235,6 +252,26 @@ fn test_discovery_outside_the_allowlist_is_refused() {
             Endpoint::parse("127.0.0.1:9").expect("e"),
         ])),
     ));
+    assert_eq!(get(addr2), "a");
+}
+
+#[test]
+fn test_a_discovered_name_is_checked_when_dialed() {
+    // T-20, D-079: a discovered name is resolved when it is dialed, and
+    // without an allowlist its special addresses are refused as a discovered
+    // address would be; the same name configured statically is the
+    // operator's and is dialed as given.
+    let (a, _) = upstream("a");
+    let name = format!("localhost:{}", a.port());
+    let (_p, addr) = serve(ProxyBuilder::new().pool(
+        "app",
+        Pool::new(["192.0.2.1:9"]).discovery(StaticDiscovery::new(vec![
+            Endpoint::parse(&name).expect("e"),
+        ])),
+    ));
+    let answer = get(addr);
+    assert_ne!(answer, "a", "a discovered name reached a loopback upstream");
+    let (_p2, addr2) = serve(ProxyBuilder::new().pool("app", Pool::new([name.as_str()])));
     assert_eq!(get(addr2), "a");
 }
 

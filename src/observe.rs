@@ -128,6 +128,8 @@ pub struct Finished<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
     pub exchanges: AtomicU64,
+    /// Exchanges in flight, held to `Limits::max_exchanges`.
+    pub active: AtomicU64,
     pub succeeded: AtomicU64,
     pub failed: AtomicU64,
     pub retries: AtomicU64,
@@ -156,6 +158,8 @@ impl Counters {
 pub struct ProxyStats {
     /// Exchanges started.
     pub exchanges: u64,
+    /// Exchanges in flight now, at most `Limits::max_exchanges` (0.8).
+    pub active: u64,
     /// Exchanges that relayed a whole response.
     pub succeeded: u64,
     /// Exchanges that failed (an error answer, or a response cut short).
@@ -173,6 +177,7 @@ impl Counters {
         let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
         ProxyStats {
             exchanges: r(&self.exchanges),
+            active: r(&self.active),
             succeeded: r(&self.succeeded),
             failed: r(&self.failed),
             retries: r(&self.retries),

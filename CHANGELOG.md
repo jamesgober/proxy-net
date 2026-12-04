@@ -11,6 +11,47 @@
 
 ## [Unreleased]
 
+### Added
+
+- `docs/OPERATIONS.md`: running proxy-net in production.
+- `docs/PLATFORM-NOTES.md`: what differs between Linux, macOS, FreeBSD,
+  and Windows, and the targets the core builds for.
+
+- `Inbound::ingress`: behind a load balancer or another proxy, the trusted
+  front end and how it names the client (`X-Forwarded-For`, another
+  forwarded field, or the PROXY protocol). The client the forwarding headers
+  write is then the real client, and append mode keeps the trusted hops.
+  `proxy_net::serve_net` re-exports serve-net for these types.
+- `ProxyStats::active`: exchanges in flight.
+- `LimitKind::Exchanges`.
+
+### Changed
+
+- serve-net 0.10.1. `ProxyService` implements serve-net 0.10's
+  `HttpService`, so a program that mounts it on its own serve-net server
+  moves to 0.10 with it. One http-net is now in the build, and a keep-alive
+  reply is no longer cut with a reset when the client reads its last part
+  slowly.
+- A response the upstream framed with `Content-Length` reaches the client
+  with that length instead of chunked, so the client sees its size. A
+  response the upstream cuts short ends with an abortive close.
+- `ResponseStart` has a `body_len` field and is `#[non_exhaustive]`.
+- `Inbound` is `Clone`, no longer `Copy`, `PartialEq`, or `Eq`.
+- An upstream WebSocket close reaches the client at once, with the
+  upstream's code, instead of at the client's next message or ping.
+- A drain ends when a change removes the endpoint, so an address added back
+  later takes traffic again.
+
+### Fixed
+
+- `Limits::max_exchanges` was not enforced. Past it a request is now
+  answered 503 with `Retry-After: 1`.
+- A pool fed by discovery with no allowlist kept a discovered host name and
+  dialed whatever it resolved to, loopback and link-local (cloud metadata)
+  addresses included, though the same addresses from discovery were
+  refused. Its addresses are now checked at each dial, by the connector and
+  by the WebSocket bridge.
+
 ---
 
 ## [0.7.0] - 2026-12-04

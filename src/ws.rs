@@ -140,9 +140,12 @@ impl Bridges {
     }
 }
 
-fn dial(addr: &EndpointAddr, deadline: Instant) -> Result<TcpStream, ErrorClass> {
+fn dial(addr: &EndpointAddr, guard: bool, deadline: Instant) -> Result<TcpStream, ErrorClass> {
     let addrs: Vec<SocketAddr> = match addr {
         EndpointAddr::Ip(a) => vec![*a],
+        EndpointAddr::Name { host, port } if guard => {
+            crate::client::connector::guarded_addrs(host, *port)?
+        }
         EndpointAddr::Name { host, port } => (&**host, *port)
             .to_socket_addrs()
             .map_err(|_| ErrorClass::Connect)?
@@ -245,7 +248,7 @@ pub(crate) fn open(
     let timeouts = cfg.timeouts();
     let result = (|| {
         let deadline = Instant::now() + timeouts.connect_value();
-        let mut stream = dial(endpoint.addr(), deadline)?;
+        let mut stream = dial(endpoint.addr(), cfg.guards_names(), deadline)?;
         stream
             .set_write_timeout(Some(timeouts.write_idle_value()))
             .map_err(|_| ErrorClass::Connect)?;
@@ -468,6 +471,17 @@ fn pump(mut read: TcpStream, live: Arc<Live>, sender: WsSender, idle: Duration) 
     }
     live.closed.store(true, Ordering::Release);
     live.fed.notify_all();
+    // The upstream ended: close the client's side now, after the messages
+    // already queued, rather than at its next message (G-14, closed by
+    // serve-net 0.9). A code that may not be sent becomes 1011. After the
+    // client closed first, this does nothing.
+    let code = u16::try_from(live.code.load(Ordering::Acquire)).unwrap_or(1011);
+    let code = if matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+        code
+    } else {
+        1011
+    };
+    let _ = sender.close(code, "");
 }
 
 impl WebSocketService for BridgeService {

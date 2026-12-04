@@ -32,6 +32,14 @@ impl std::fmt::Debug for TlsConnector {
 }
 
 impl TlsConnector {
+    /// Checks a name's addresses at each dial (D-079).
+    pub(crate) fn guarding_names(mut self) -> TlsConnector {
+        self.tcp = self.tcp.guarding_names();
+        self
+    }
+}
+
+impl TlsConnector {
     /// A connector for `tls`.
     ///
     /// # Errors

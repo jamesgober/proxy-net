@@ -300,7 +300,9 @@ impl ProxyHandle {
 
     /// Drains one endpoint: it takes no new exchanges, finishes the ones in
     /// flight, and its idle connections close; it stays draining across
-    /// reloads. `false` when there is no such endpoint.
+    /// reloads while it is in the configuration. Once a change removes it,
+    /// the drain is over: added back later, it starts fresh (0.8). `false`
+    /// when there is no such endpoint.
     pub fn drain_endpoint(&self, pool: &str, endpoint: &EndpointAddr) -> bool {
         self.shared.drain(pool, endpoint)
     }

@@ -117,6 +117,7 @@ proxy-net receives requests that serve-net has already admitted, picks an upstre
 | 0.5.0 | WebSocket bridge, TLS and the PROXY protocol to upstreams, live reload, draining, discovery, slow start, request ids (*shipped*) |
 | 0.6.0 | `wss` upstreams through the bridge, `Inbound` and `Proxy::serve_with`, buffers reused across exchanges (*shipped*) |
 | 0.7.0 | hardening: `Inbound::read_buffer`, the experimental `PoolLimits::adaptive_concurrency`, `EndpointHealth::adaptive_limit` (*shipped*) |
+| 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len` (*on main, not yet released*) |
 
 ### Features
 
@@ -213,7 +214,7 @@ impl Running {
     pub fn local_addr(&self) -> Option<SocketAddr>;
     pub fn handle(&self) -> ProxyHandle;
     pub fn drain(self, within: Duration) -> serve_net::DrainReport;  // stop accepting, finish exchanges, stop
-    pub fn wait(self) -> serve_net::DrainReport;                    // until a signal or a drain from elsewhere
+    pub fn wait(self) -> serve_net::DrainReport;                    // until the server stops
 }
 ```
 
@@ -234,7 +235,8 @@ pub struct EndpointHealth { pub addr: EndpointAddr, pub state: EndpointState, pu
                             pub ramp: u32,    // slow-start share in percent, 100 when not ramping
                             pub adaptive_limit: Option<u32> }   // 0.7: the adaptive limit, when on
 pub struct ProxyStats { pub exchanges: u64, pub succeeded: u64, pub failed: u64, pub retries: u64,
-                        pub refused: u64, pub desyncs: u64 }
+                        pub refused: u64, pub desyncs: u64,
+                        pub active: u64 }   // 0.8: exchanges in flight, at most Limits::max_exchanges
 ```
 
 ```rust,no_run
@@ -297,10 +299,12 @@ let builder = proxy_net::ProxyBuilder::new().observer(Retries::default());
 
 ### `Inbound`
 
-*Shipped (0.6, feature `serve`).* How `Proxy::serve_with` accepts clients.
+*Shipped (0.6, feature `serve`).* How `Proxy::serve_with` accepts clients. From 0.8 it is `Clone` (not `Copy`), and its builder methods other than `ingress` stay `const`.
 
 ```rust,ignore
 impl Inbound {
+    pub fn ingress(self, ingress: serve_net::Ingress) -> Inbound;   // 0.8: whom to trust in front; Direct by default
+    pub fn ingress_value(&self) -> &serve_net::Ingress;
     pub const fn new() -> Inbound;                         // 256 workers, 16 per source, serve-net's own cap
     pub const fn workers(self, n: u16) -> Inbound;          // blocking workers: the most clients at once
     pub const fn max_per_source(self, n: u32) -> Inbound;   // per IPv4 address or IPv6 /64
@@ -316,6 +320,7 @@ impl Inbound {
 - Each open client connection holds one worker. The per-source cap keeps one address from holding every worker; connections above it are closed as they arrive.
 - Behind a load balancer or another proxy every client arrives from a few addresses: raise `max_per_source` to what each of them carries. It can be at most the connection cap (`max_connections`, or the workers less serve-net's headroom: 224 of 256); above it the server refuses to start.
 - `read_buffer` (0.7) is what each client connection reads into, 16 KiB by default. 4 KiB brings an active exchange from about 27 KiB of heap to about 15 KiB and halves upload throughput per connection (about 500 MiB/s against 1.1 GB/s); see `docs/PERFORMANCE.md`.
+- `ingress` (0.8): behind a load balancer or another proxy, the trusted front end and how it names the client (`X-Forwarded-For`, another forwarded field, or the PROXY protocol), as serve-net's `Ingress`. The client the forwarding headers write is then the one the front end names, and append mode keeps the trusted hops (D-080). A trusted peer that names no client is refused. `serve_net` is re-exported for these types.
 - A zero setting, or a read buffer that is not a power of two from 1 KiB to 64 KiB, is refused with `ProxyError::Inbound`.
 
 ```rust
@@ -345,7 +350,7 @@ impl ProxyHandle {
 
 - `reload` checks the new configuration (asking discovery sources again), builds its running state beside the current one, and swaps it in. An endpoint in both (same pool name and address) keeps its health, its pooled connections, and its slow-start ramp; one that is gone takes nothing new and finishes what it has. On an error the running configuration is unchanged.
 - `set_endpoints` replaces one pool's endpoints the same way, without asking discovery. Errors: `UnknownPool`, or the new configuration's error.
-- `drain_endpoint` takes an endpoint out of rotation: it takes no new exchanges, finishes the ones in flight, and its idle connections close. It stays draining across reloads. `false` when there is no such endpoint.
+- `drain_endpoint` takes an endpoint out of rotation: it takes no new exchanges, finishes the ones in flight, and its idle connections close. It stays draining across reloads while it is in the configuration; a change that removes it ends the drain, so added back it starts fresh (0.8, D-082). `false` when there is no such endpoint.
 - The observer, the connector, and the counters stay across changes. A request in flight finishes on the configuration it started with.
 
 ```rust,no_run
@@ -453,7 +458,8 @@ let pool = Pool::new(["api.internal:443"]).tls(UpstreamTls::new().server_name("a
 - The subprotocol the upstream chose goes to the client. serve-net keeps these names for the life of the process, so the bridge accepts at most 64 distinct names; past that an upgrade answers 502.
 - 0.6: a pool with `tls` is bridged (`wss`). The certificate is verified as for any TLS pool before the upgrade is sent; a handshake that fails answers 502 and no upgrade reaches the upstream. The bridge's two threads share the TLS session under one lock, so records leave in the order they were sealed.
 - permessage-deflate is not negotiated with either side (0.6 decision): see `docs/PERFORMANCE.md` for what it would cost.
-- serve-net cannot yet close a client's WebSocket from outside a callback, so an upstream close reaches the client at its next message, or when the tunnel idle timeout ends the connection.
+- An upstream close reaches the client at once, with the upstream's code, after the messages already queued (0.8, serve-net 0.9's `WsSender::close`; a code that may not be sent becomes 1011). Before 0.8 it waited for the client's next message or the ping interval.
+- The bridge dials the upstream itself (it needs a socket it can read and write from two threads), so a custom `ProxyBuilder::connector` is not used for upgrades, and the dial takes no connection place from the endpoint's cap. A discovered name is checked as the connector checks it (0.8, D-079).
 
 ---
 
@@ -537,7 +543,9 @@ impl Forward {
     pub fn read_body(&mut self, out: &mut Vec<u8>, max: usize) -> Result<bool, Failure>; // true: ended
     pub fn abandon(&mut self);   // the client went away
 }
-pub struct ResponseStart { pub status: u16, pub fields: FieldList, pub has_body: bool }
+#[non_exhaustive]                                                     // 0.8
+pub struct ResponseStart { pub status: u16, pub fields: FieldList, pub has_body: bool,
+                          pub body_len: Option<u64> }                 // 0.8: the upstream's Content-Length
 pub struct Failure { pub class: ErrorClass, pub status: Option<u16> }
 ```
 
@@ -660,7 +668,7 @@ assert_eq!(config.pool_at(0).map(|p| p.name()), Some("app"));
 | `max_response_body` | none | any | largest response body relayed |
 | `request_buffer` | 64 KiB | 1 KiB to 16 MiB, at most `max_request_body` | body bytes held before an upstream connection is taken, and the most a retry replays |
 | `relay_buffer` | 64 KiB | 1 KiB to 16 MiB | response bytes read per step |
-| `max_exchanges` | 4,096 | at least 1 | exchanges in flight |
+| `max_exchanges` | 4,096 | at least 1 | exchanges in flight; above it 503 with `Retry-After: 1` (enforced from 0.8; `ProxyStats::active` counts them) |
 | `max_response_head` | 16 KiB | 1 KiB to 1 MiB | largest upstream response head |
 | `max_response_fields` | 100 | 1 to 1,000 | most fields in an upstream response head |
 

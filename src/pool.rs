@@ -265,6 +265,7 @@ impl Pool {
             }));
         }
         Ok(PoolConfig {
+            guard_names: discovered && self.allow.is_empty(),
             name: name.into(),
             endpoints: endpoints.into_boxed_slice(),
             balance: self.balance,
@@ -314,9 +315,19 @@ pub struct PoolConfig {
     tls: Option<UpstreamTls>,
     slow_start: Duration,
     allow: Box<[Cidr]>,
+    /// Discovered endpoints with no allowlist: a name's addresses are checked
+    /// when it is dialed, as discovery checks addresses (D-079).
+    guard_names: bool,
 }
 
 impl PoolConfig {
+    /// True when the addresses a name resolves to are checked at each dial:
+    /// the pool's endpoints come from discovery and it has no allowlist.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn guards_names(&self) -> bool {
+        self.guard_names
+    }
+
     /// The pool's name.
     pub fn name(&self) -> &str {
         &self.name
