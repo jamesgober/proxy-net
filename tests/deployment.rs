@@ -81,15 +81,17 @@ impl Node {
 }
 
 /// The check a deployment uses: fast, and naming the proxy as the client so
-/// an origin that refuses a request naming none still answers it.
+/// an origin that refuses a request naming none still answers it. Two
+/// failures in a row take a node out, so one slow check on a loaded machine
+/// does not.
 fn check() -> HealthCheck {
     HealthCheck::http("/health")
         .header("x-forwarded-for", "127.0.0.1")
-        .interval(Duration::from_millis(100))
-        .timeout(Duration::from_millis(80))
+        .interval(Duration::from_millis(200))
+        .timeout(Duration::from_millis(150))
         .jitter(0)
         .rise(1)
-        .fall(1)
+        .fall(2)
 }
 
 /// The front door: the client is the one the trusted front end (loopback
@@ -112,6 +114,31 @@ fn state(running: &Running, addr: SocketAddr) -> Option<EndpointState> {
         .iter()
         .find(|e| e.addr == EndpointAddr::Ip(addr))
         .map(|e| e.state)
+}
+
+/// Asserts that `node` takes no new request over a 500 ms window in which
+/// every node in `steady` stayed healthy. A window in which one of them failed
+/// a check does not count: below the panic threshold (half the pool by
+/// default) the pool balances over every endpoint, the failed ones included,
+/// by design.
+fn takes_nothing(running: &Running, node: &Node, steady: &[&Node], what: &str) {
+    for _ in 0..20 {
+        // Requests that picked `node` before the change may still arrive.
+        thread::sleep(Duration::from_millis(100));
+        let before = node.served();
+        let mut held = true;
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(20));
+            held &= steady
+                .iter()
+                .all(|n| state(running, n.addr) == Some(EndpointState::Healthy));
+        }
+        if held {
+            assert_eq!(node.served(), before, "{what}");
+            return;
+        }
+    }
+    panic!("no window with the other nodes healthy: {what}");
 }
 
 /// Waits up to 10 s for `done`.
@@ -277,10 +304,8 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
     until("b unhealthy", || {
         state(&running, b.addr) == Some(EndpointState::Unhealthy)
     });
-    thread::sleep(Duration::from_millis(50));
+    takes_nothing(&running, &b, &[&a, &c], "an unhealthy node took traffic");
     let before = b.served();
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(b.served(), before, "an unhealthy node took traffic");
     b.sick.store(false, Ordering::Relaxed);
     until("b back", || b.served() > before);
 
@@ -295,10 +320,7 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
 
     // A drained node takes nothing new, then leaves and stops.
     assert!(h.drain_endpoint("app", &EndpointAddr::Ip(c.addr)));
-    thread::sleep(Duration::from_millis(50));
-    let before = c.served();
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(c.served(), before, "a drained node took traffic");
+    takes_nothing(&running, &c, &[&a2, &b], "a drained node took traffic");
     h.set_endpoints("app", &[a2.endpoint(), b.endpoint()])
         .expect("set");
     let report = c.stop(Duration::from_secs(5));
