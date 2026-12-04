@@ -71,6 +71,25 @@ jobs:
       - name: Build the library for a target without std
         run: cargo build --lib --no-default-features --target aarch64-unknown-none
 
+  deployment:
+    name: Deployment end to end (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The proxy in front of serve-net origins over real sockets, with nodes
+      # failing checks, replaced, drained and stopped under steady traffic,
+      # then a minute more of traffic. No request may fail (D-084).
+      - name: Run the deployment test
+        run: cargo test --release --all-features --test deployment -- --nocapture
+        env:
+          PROXY_NET_E2E_SECONDS: "60"
+
   loom:
     name: loom (model-checked concurrency)
     runs-on: ubuntu-latest

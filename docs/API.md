@@ -15,7 +15,7 @@
 <br>
 
 > Every public item of `proxy-net`: what it does, its parameters, its errors,
-> and examples. **Version `0.7.0`.** This file is the API
+> and examples. **Version `0.8.0`.** This file is the API
 > contract: items marked *shipped* are in this build; items marked with a
 > later version are the locked shape of what comes next, and their names and
 > signatures change only with a migration note.
@@ -117,7 +117,7 @@ proxy-net receives requests that serve-net has already admitted, picks an upstre
 | 0.5.0 | WebSocket bridge, TLS and the PROXY protocol to upstreams, live reload, draining, discovery, slow start, request ids (*shipped*) |
 | 0.6.0 | `wss` upstreams through the bridge, `Inbound` and `Proxy::serve_with`, buffers reused across exchanges (*shipped*) |
 | 0.7.0 | hardening: `Inbound::read_buffer`, the experimental `PoolLimits::adaptive_concurrency`, `EndpointHealth::adaptive_limit` (*shipped*) |
-| 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len` (*on main, not yet released*) |
+| 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len`, `HealthCheck::header`; a kept connection closed before answering is retried (*shipped*) |
 
 ### Features
 
@@ -993,6 +993,7 @@ let sticky = Balance::consistent_hash(HashKey::ClientAddress).bounded_load(150);
 | `expect_status` | 200..=399 | within 100..=599 |
 | `expect_body` | none | 1 to 4,096 bytes, looked for in the first 4 KiB |
 | `host` | the endpoint's server name | a host or host:port |
+| `header(name, value)` (0.8) | none | up to 8 (`MAX_CHECK_HEADERS`); a token name and a field value of at most 1,024 bytes; no framing, hop-by-hop, `Host`, or `Via` |
 
 ```rust
 use std::time::Duration;
@@ -1002,6 +1003,8 @@ let check = proxy_net::HealthCheck::http("/ready")
     .expect_body("ok");
 # let _ = check;
 ```
+
+An origin behind a trusted-proxy ingress (serve-net's `Ingress::Proxy`, for one) refuses a request that names no client, and a check names none unless told to: name the proxy itself with `.header("x-forwarded-for", "127.0.0.1")` (D-086). The forwarding fields are allowed here because a check has no client of its own.
 
 ### `Outlier`
 

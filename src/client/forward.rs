@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use std::vec::Vec;
 
-use http_net::{BodyFraming, ClientConn, ClientEvent, Request};
+use http_net::{BodyFraming, ClientConn, ClientEvent, HttpError, Request};
 
 use super::pool::{Taken, UpstreamConn};
 use super::runtime::Runtime;
@@ -659,6 +659,11 @@ impl Forward {
         let Some(conn) = self.conn.as_mut() else {
             return Err(ErrorClass::UpstreamReset);
         };
+        // Whether any byte of a response arrived. A connection that ends
+        // before one is a reset, which a retry may fix (a kept connection the
+        // upstream closed as the request went out); a head cut short is a
+        // malformed response (D-085).
+        let mut got_any = false;
         loop {
             match conn.http.poll() {
                 Ok(ClientEvent::Response(head)) => {
@@ -693,11 +698,13 @@ impl Forward {
                     if n == 0 {
                         conn.http.feed_eof();
                     } else {
+                        got_any = true;
                         conn.http.commit(n);
                     }
                 }
                 Ok(ClientEvent::Closed) => return Err(ErrorClass::UpstreamReset),
                 Ok(_) => {}
+                Err(HttpError::UnexpectedEof) if !got_any => return Err(ErrorClass::UpstreamReset),
                 Err(_) => return Err(ErrorClass::UpstreamProtocol),
             }
         }

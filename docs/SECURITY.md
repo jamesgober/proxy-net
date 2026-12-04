@@ -17,7 +17,7 @@
 > The threat model, every threat with its defence, its test, and its cost,
 > where proxy-net is stricter than the RFCs, the settings that matter, the
 > 0.7 hardening record, and what proxy-net does not defend against. Version
-> `0.7.0`. Every threat T-1 to T-22 has an attack test over real sockets or
+> `0.8.0`. Every threat T-1 to T-22 has an attack test over real sockets or
 > on the code that decides it. The reasons are in the decision log of
 > [`../dev/PLAN.md`](../dev/PLAN.md).
 

@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.8.0] - 2026-12-04
+
 ### Added
 
 - `docs/OPERATIONS.md`: running proxy-net in production.
@@ -24,6 +28,14 @@
   `proxy_net::serve_net` re-exports serve-net for these types.
 - `ProxyStats::active`: exchanges in flight.
 - `LimitKind::Exchanges`.
+- `HealthCheck::header`: fields an HTTP health check sends, up to
+  `MAX_CHECK_HEADERS` (8). An origin behind a trusted-proxy ingress refuses a
+  check that names no client; `.header("x-forwarded-for", "127.0.0.1")`
+  names the proxy.
+- `tests/deployment.rs`: the proxy behind a trusted front end, in front of
+  serve-net origins, with nodes failing checks, replaced, drained, and
+  stopped under steady traffic; no request may fail. CI runs it in release
+  on Linux and Windows.
 
 ### Changed
 
@@ -51,6 +63,9 @@
   addresses included, though the same addresses from discovery were
   refused. Its addresses are now checked at each dial, by the connector and
   by the WebSocket bridge.
+- A kept upstream connection that closed before any response byte (the
+  upstream closing it as the request went out) answered 502 as a malformed
+  response. It is now a reset and is retried under the usual rules.
 
 ---
 
@@ -371,7 +386,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/proxy-net/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/jamesgober/proxy-net/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/jamesgober/proxy-net/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/jamesgober/proxy-net/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/jamesgober/proxy-net/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jamesgober/proxy-net/compare/v0.4.0...v0.5.0

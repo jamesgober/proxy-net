@@ -510,7 +510,11 @@ pub struct HealthCheck {
     jitter_percent: u8,
     rise: u8,
     fall: u8,
+    headers: Vec<(Box<str>, Box<str>)>,
 }
+
+/// The most fields [`HealthCheck::header`] adds to one check request.
+pub const MAX_CHECK_HEADERS: usize = 8;
 
 /// What an active health check sends.
 #[non_exhaustive]
@@ -555,6 +559,7 @@ impl HealthCheck {
             jitter_percent: 10,
             rise: 2,
             fall: 3,
+            headers: Vec::new(),
         }
     }
 
@@ -612,6 +617,29 @@ impl HealthCheck {
         self
     }
 
+    /// A field the check request carries (HTTP checks), up to
+    /// [`MAX_CHECK_HEADERS`] of them. An origin behind a trusted-proxy ingress
+    /// refuses a request that names no client, health checks included; name
+    /// the proxy itself there, for example
+    /// `.header("x-forwarded-for", "127.0.0.1")`. Framing, hop-by-hop fields
+    /// and `Host` are refused when the configuration is built (`Host` has
+    /// [`HealthCheck::host`]); the forwarding fields are allowed, since a check
+    /// has no client of its own to forward.
+    ///
+    /// ```
+    /// let check = proxy_net::HealthCheck::http("/health").header("x-forwarded-for", "127.0.0.1");
+    /// assert_eq!(check.headers_value().len(), 1);
+    /// ```
+    pub fn header(mut self, name: &str, value: &str) -> HealthCheck {
+        self.headers.push((syntax::lower(name), value.into()));
+        self
+    }
+
+    /// The fields [`HealthCheck::header`] added, names in lower case.
+    pub fn headers_value(&self) -> &[(Box<str>, Box<str>)] {
+        &self.headers
+    }
+
     /// What the check sends.
     pub fn kind(&self) -> &CheckKind {
         &self.kind
@@ -658,6 +686,20 @@ impl HealthCheck {
         }
         if !(1..=100).contains(&self.fall) {
             return limit("health.fall");
+        }
+        if self.headers.len() > MAX_CHECK_HEADERS {
+            return limit("health.headers");
+        }
+        for (name, value) in &self.headers {
+            if !syntax::is_token(name.as_bytes()) {
+                return Err(ConfigReason::HeaderName);
+            }
+            if crate::rewrite::RESERVED.contains(&&**name) {
+                return Err(ConfigReason::ReservedHeader);
+            }
+            if value.len() > 1024 || !syntax::is_field_value(value.as_bytes()) {
+                return Err(ConfigReason::HeaderValue);
+            }
         }
         if let CheckKind::Http {
             path,
@@ -1276,13 +1318,27 @@ mod tests {
             HealthCheck::http("/h").expect_status(RangeInclusive::new(300, 200)),
             HealthCheck::http("/h").expect_body(""),
             HealthCheck::http("/h").host("bad host"),
+            HealthCheck::http("/h").header("bad name", "v"),
+            HealthCheck::http("/h").header("Host", "h"),
+            HealthCheck::http("/h").header("content-length", "0"),
+            HealthCheck::http("/h").header(
+                "x-a",
+                "line
+x-b: smuggled",
+            ),
+            (0..=MAX_CHECK_HEADERS).fold(HealthCheck::http("/h"), |h, _| h.header("x-a", "1")),
         ];
         for h in bad {
             assert!(check(h.clone()).is_err(), "{h:?}");
         }
         let h = HealthCheck::http("/h")
             .host("app.internal")
-            .expect_body("ok");
+            .expect_body("ok")
+            .header("X-Forwarded-For", "127.0.0.1");
+        assert_eq!(
+            h.headers_value(),
+            &[(Box::from("x-forwarded-for"), Box::from("127.0.0.1"))]
+        );
         assert!(check(h.clone()).is_ok());
         assert_eq!(h.rise_value(), 2);
         assert_eq!(h.fall_value(), 3);

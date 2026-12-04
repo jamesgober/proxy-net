@@ -253,7 +253,11 @@ fn probe(rt: &Runtime, p: usize, id: EndpointId) -> bool {
                     .map(str::to_string)
                     .unwrap_or_else(|| endpoint.addr().to_string()),
             };
-            let request = Request::new("GET", path).header("host", host).close();
+            let mut request = Request::new("GET", path).header("host", host);
+            for (name, value) in check.headers_value() {
+                request = request.header(name, value.as_bytes());
+            }
+            let request = request.close();
             let mut http = ClientConn::with_limits(http_net::Limits::default().with_max_body(4096));
             let mut out = Vec::new();
             if http.send_request(&request, &mut out).is_err() || io.send(&out, deadline).is_err() {
