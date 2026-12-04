@@ -118,7 +118,7 @@ Every security setting has a secure default; these are the ones to know.
 
 - **Attack suite.** Every threat above has its test; the new ones in 0.7 are in `tests/attacks_suite.rs` (T-8, T-9, T-12, T-16, T-18, T-19, T-21, T-22), and `tests/multi_node.rs` runs chains, loops, and failover between proxies.
 - **Differential checking (idea I-6).** The bytes the proxy writes upstream for 20,000 generated requests, and for every fuzzed input of the `differential` target, read the same to http-net and to an independent strict reader, with no hop-by-hop or client framing field forwarded.
-- **Fuzzing.** Nine targets (`endpoint`, `route_pattern`, `route_match`, `path_check`, `request_fields`, `exchange`, `upstream_response`, `forwarded_append`, `differential`), each run for 24 hours: see the results below. Every target also runs for 60 seconds in CI.
+- **Fuzzing.** Nine targets (`endpoint`, `route_pattern`, `route_match`, `path_check`, `request_fields`, `exchange`, `upstream_response`, `forwarded_append`, `differential`), each run for 24 hours: see the results below. The last runs were on GitHub Actions (`.github/workflows/fuzz-long.yml`), where a job ends at 6 hours, so 24 hours there is a chain of runs, each starting from the corpus the one before it left. Every target also runs for 60 seconds in CI.
 - **Soak.** `benches/soak.rs` for 24 hours on Linux and on Windows: mixed traffic, a flapping origin, live endpoint changes every 2 minutes, a reload every 10; checked for exchanges that never end, upstream exchanges left active, unexpected statuses, and heap growth. Results below.
 - **Memory.** 27 KiB of heap per active exchange by default, 15 KiB with `Inbound::read_buffer(4096)` (`tests/memory.rs`).
 
@@ -126,15 +126,15 @@ Results of the 24-hour runs:
 
 | Run | Result |
 |---|---|
-| Fuzz `endpoint`, 24 hours | 21.7 billion inputs, no findings |
-| Fuzz `route_match`, 24 hours | 9.7 billion inputs, no findings |
-| Fuzz `path_check`, 24 hours | 6.6 billion inputs, no findings |
-| Fuzz `exchange`, 24 hours | 6.2 billion inputs, no findings |
-| Fuzz `request_fields`, 24 hours | 2.3 billion inputs, no findings |
-| Fuzz `route_pattern`, 24 hours | 1.8 billion inputs, no findings |
-| Fuzz `upstream_response`, 24 hours | 747 million inputs, no findings |
-| Fuzz `forwarded_append` | stopped after 2.5 hours on a real bug, fixed below; again after 35 minutes on the fix, on a second one, fixed below; running 24 hours again |
-| Fuzz `differential` | stopped after 8 hours on a fault in the test's own oracle, fixed below; the rerun ended at 7.8 hours, with no finding, when the machine's Linux environment was stopped; running 24 hours again |
+| Fuzz `endpoint`, 24 hours, then 5.5 hours on the release code | 21.7 billion inputs, then 6.0 billion, no findings |
+| Fuzz `route_match`, 24 hours, then 5.5 hours on the release code | 9.7 billion inputs, then 2.4 billion, no findings |
+| Fuzz `path_check`, 24 hours, then 5.5 hours on the release code | 6.6 billion inputs, then 695 million, no findings |
+| Fuzz `exchange`, 24 hours, then 5.5 hours on the release code | 6.2 billion inputs, then 1.04 billion, no findings |
+| Fuzz `request_fields`, 24 hours, then 5.5 hours on the release code | 2.3 billion inputs, then 416 million, no findings |
+| Fuzz `route_pattern`, 24 hours, then 5.5 hours on the release code | 1.8 billion inputs, then 500 million, no findings |
+| Fuzz `upstream_response`, 24 hours, then 5.5 hours on the release code | 747 million inputs, then 114 million, no findings |
+| Fuzz `forwarded_append`, 24 hours on the release code | 1.14 billion inputs, no findings. Earlier runs stopped after 2.5 hours on a real bug, and after 35 minutes on the fix on a second one; both are fixed below |
+| Fuzz `differential`, 24 hours on the release code | 355 million inputs, no findings. An earlier run stopped after 8 hours on a fault in the test's own oracle, fixed below; the rerun ended at 7.8 hours, with no finding, when the machine's Linux environment was stopped |
 | Soak, Linux, 24 hours | passed: 590 million requests, none stuck, no unexpected status, live heap grew 4.4% over the second half (limit 10%) |
 | Soak, Windows, 24 hours | passed: 524 million requests, none stuck, no unexpected status, live heap grew 6.2% over the second half; 107 connects refused by the client's own port table (counted apart) |
 

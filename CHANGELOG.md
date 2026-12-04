@@ -13,7 +13,7 @@
 
 ---
 
-## [0.7.0] - 2026-11-20
+## [0.7.0] - 2026-12-04
 
 Hardening: an attack test for every threat, several proxies at once, the
 upstream bytes checked against a second parser, 24-hour fuzzing and soaks,
