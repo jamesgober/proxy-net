@@ -21,7 +21,7 @@ mod path;
 pub(crate) mod route;
 mod tick;
 
-pub use balance::Balancer;
+pub use balance::{Balancer, Choice, Trial};
 pub use budget::{RetryBudget, is_idempotent};
 pub use class::{ErrorClass, LimitKind, Outcome, RefusalKind, TimeoutKind};
 pub use exchange::{Action, Event, Exchange};

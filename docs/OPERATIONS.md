@@ -346,6 +346,28 @@ What an operator sees:
   purpose. It is not taken out: for
   that, list the status in `on_status` or add an active check. Watch
   `EndpointHealth::failing`.
+- **Unproven servers** (0.10). A server that was added by a live change, came
+  back (from ejection, a failed check, or a drain), or failed is unproven until
+  it has given five answers below 500. While the pool has proven servers:
+  - uploads that cannot be sent again, other requests that are not idempotent,
+    WebSocket upgrades, and retries go to proven servers;
+  - it gets one request at a time until its first good answer, so a server
+    that hangs holds up one client, not hundreds;
+  - when it answers 500 to 599 to a request that can be sent again, the
+    request goes once to a proven server, within `Retry::attempts` and the
+    retry budget. Without budget the client gets the server's own answer.
+
+  The rule steps aside when no proven server is left, when a larger share of
+  the pool than `Outlier::max_ejected` (default 50%) is unproven, and for a
+  server that got no request it could be tried with for 10 seconds. So a pool
+  of one server never notices it. `max_ejected(0)` turns it off, and ejection
+  with it. Servers in the configuration at the start count as proven.
+
+  What it cannot see: a server that answers five reads well and fails uploads.
+  With consistent hashing, a key's uploads go to the next server while its own
+  is unproven. A request that takes long to answer holds the one place for as
+  long, at most `Timeouts::response_head`; until then the others carry the
+  load. `EndpointHealth::unproven` shows the state.
 - **Active checks.** `rise` successes in a row make an endpoint healthy, `fall`
   failures unhealthy. In a pool with an active check, an endpoint whose health
   is not known yet takes no traffic, except under the panic threshold.
@@ -482,6 +504,12 @@ One server at a time (0.10):
 4. `restore_endpoint(pool, addr)`. In a pool with active checks the server
    takes traffic once it has passed them; without them it takes traffic at
    once, so wait until it answers before you restore it.
+
+A healthy server is back to its full share of requests that can be sent again
+after one good answer, and of all others after five. With `slow_start` the
+ramp comes on top: whichever takes longer decides. Until the first answer it
+gets one request at a time, so that takes one turn of the balancer and the
+time of one request. See [Health checks and ejection](#health-checks-and-ejection).
 
 What to know:
 

@@ -1,7 +1,8 @@
 //! The exchange state machine on arbitrary event sequences and times.
 //! Oracle: it never panics; at most one ending; no retry after the response
 //! head was relayed, of a non-idempotent method, or of a body not held; no
-//! status after the head was relayed; no more attempts than configured.
+//! status after the head was relayed; no more attempts than configured; at
+//! most one second try, under the rules of a retry.
 
 #![no_main]
 
@@ -62,6 +63,7 @@ enum Ev {
     Sent,
     Progress,
     ResponseHead(u16),
+    UnprovenError(u16),
     ResponseEnd(bool),
     UpstreamFailed(Class),
     ClientGone,
@@ -81,6 +83,7 @@ impl Ev {
             Ev::Sent => Event::Sent,
             Ev::Progress => Event::Progress,
             Ev::ResponseHead(s) => Event::ResponseHead(s),
+            Ev::UnprovenError(s) => Event::UnprovenError(s),
             Ev::ResponseEnd(r) => Event::ResponseEnd { reusable: r },
             Ev::UpstreamFailed(c) => Event::UpstreamFailed(c.get()),
             Ev::ClientGone => Event::ClientGone,
@@ -107,6 +110,7 @@ fuzz_target!(|input: Input| {
     };
     let mut ex = Exchange::new(method, input.replayable, &config().pools()[0], Tick(0));
     let (mut now, mut endings, mut relayed) = (0u64, 0, false);
+    let mut second_tries = 0;
     for (e, dt) in input.events {
         now = now.saturating_add(u64::from(dt) * 1_000_000);
         let event = e.get();
@@ -124,6 +128,11 @@ fuzz_target!(|input: Input| {
                 );
                 assert!(input.replayable);
             }
+            Action::SecondTry => {
+                second_tries += 1;
+                assert!(!relayed && input.replayable);
+                assert!(method == b"GET" || method == b"PUT");
+            }
             Action::Finish { .. } => endings += 1,
             Action::Fail { status, .. } => {
                 endings += 1;
@@ -136,5 +145,5 @@ fuzz_target!(|input: Input| {
             assert!(!ex.is_over() || d == Tick(0));
         }
     }
-    assert!(endings <= 1);
+    assert!(endings <= 1 && second_tries <= 1);
 });

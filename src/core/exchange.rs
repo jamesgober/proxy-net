@@ -38,6 +38,10 @@ pub enum Event {
     /// The response head arrived with this status (1xx are handled by the
     /// caller and not reported).
     ResponseHead(u16),
+    /// As `ResponseHead`, from an unproven endpoint whose status is 500 to
+    /// 599 while the pool has proven ones
+    /// ([`Choice::unproven`](super::Choice::unproven)).
+    UnprovenError(u16),
     /// The response ended; `reusable` says the upstream connection can go
     /// back to the pool as far as the parser can tell.
     ResponseEnd {
@@ -95,6 +99,11 @@ pub enum Action {
         /// Why the attempt failed (report it to health).
         class: ErrorClass,
     },
+    /// An unproven endpoint answered 500 to 599: the request may go to a
+    /// proven one instead, once. Choose it and ask the retry budget, and
+    /// answer with `RetryGranted` or `RetryDenied`. Keep the response until
+    /// then: when denied it is relayed.
+    SecondTry,
     /// Wait until `until` before connecting again to the same endpoint.
     Backoff {
         /// The endpoint.
@@ -132,6 +141,7 @@ enum State {
     Awaiting,
     Relaying,
     RetryWait,
+    SecondWait,
     Backoff,
     Done,
     Failed,
@@ -175,6 +185,7 @@ pub struct Exchange {
     current: Option<EndpointId>,
     relayed: bool,
     early: bool,
+    second_used: bool,
     last: Option<ErrorClass>,
     deadline: Option<(Tick, TimeoutKind)>,
     total: Option<Tick>,
@@ -210,6 +221,7 @@ impl Exchange {
             current: None,
             relayed: false,
             early: false,
+            second_used: false,
             last: None,
             deadline: None,
             total: t.total_value().map(|d| now.after(d)),
@@ -236,6 +248,12 @@ impl Exchange {
     /// The attempt number, from 1 (0 before `Start`).
     pub fn attempt(&self) -> u8 {
         self.attempt
+    }
+
+    /// True when the request may be sent to an endpoint more than once: its
+    /// method is idempotent and its whole body is held.
+    pub fn is_repeatable(&self) -> bool {
+        self.idempotent && self.replayable
     }
 
     /// The last failure, if any.
@@ -365,11 +383,19 @@ impl Exchange {
                 // A response before the request was sent in full ends the
                 // request; the connection is not reused.
                 self.early = self.state == State::Sending;
-                self.state = State::Relaying;
-                self.relayed = true;
-                let deadline = self.arm(now, self.read_idle, TimeoutKind::ReadIdle);
-                Action::Relay { deadline }
+                self.relay(now)
             }
+            (State::Sending | State::Awaiting, Event::UnprovenError(status)) => {
+                if self.second_used || !self.may_retry(ErrorClass::UpstreamStatus) {
+                    return self.on(Event::ResponseHead(status), now);
+                }
+                self.second_used = true;
+                self.early = self.state == State::Sending;
+                self.state = State::SecondWait;
+                self.deadline = None;
+                Action::SecondTry
+            }
+            (State::SecondWait, Event::RetryDenied) => self.relay(now),
             (State::Relaying, Event::Progress) => {
                 let deadline = self.arm(now, self.read_idle, TimeoutKind::ReadIdle);
                 Action::Relay { deadline }
@@ -388,7 +414,11 @@ impl Exchange {
             (State::Sending | State::Awaiting | State::Relaying, Event::UpstreamFailed(class)) => {
                 self.failed_attempt(class)
             }
-            (State::RetryWait, Event::RetryGranted) => {
+            (State::RetryWait | State::SecondWait, Event::RetryGranted) => {
+                if self.state == State::SecondWait {
+                    self.last = Some(ErrorClass::UpstreamStatus);
+                    self.early = false;
+                }
                 if let Some(id) = self.current.take() {
                     if self.tried_len < MAX_ATTEMPTS && !self.tried().contains(&id) {
                         self.tried[self.tried_len] = id;
@@ -408,6 +438,13 @@ impl Exchange {
             (_, Event::Tick) => self.check_deadline(now),
             _ => Action::Nothing,
         }
+    }
+
+    fn relay(&mut self, now: Tick) -> Action {
+        self.state = State::Relaying;
+        self.relayed = true;
+        let deadline = self.arm(now, self.read_idle, TimeoutKind::ReadIdle);
+        Action::Relay { deadline }
     }
 
     fn connect_now(&mut self, id: EndpointId, now: Tick) -> Action {
@@ -758,5 +795,55 @@ mod tests {
         );
         assert_eq!(ex.endpoint(), Some(EndpointId(0)));
         assert_eq!(ex.attempt(), 1);
+    }
+
+    #[test]
+    fn test_an_unproven_endpoints_error_gets_one_second_try() {
+        let error = |ex: &mut Exchange| {
+            let _ = ex.on(Event::Sent, Tick(1));
+            ex.on(Event::UnprovenError(500), Tick(2))
+        };
+        // With attempts left, so that only the rule says no to a third.
+        let many = pool(Pool::new(["10.0.0.1:80"]).retry(Retry::default().attempts(5)));
+        let mut ex = Exchange::new(b"GET", true, &many, Tick(0));
+        connected(&mut ex);
+        assert_eq!(error(&mut ex), Action::SecondTry);
+        assert!(!ex.relayed());
+        let mut denied = ex.clone();
+        assert_eq!(
+            ex.on(Event::RetryGranted, Tick(2)),
+            Action::Pick { attempt: 2 }
+        );
+        assert_eq!(ex.tried(), &[EndpointId(0)]);
+        assert_eq!(ex.last_failure(), Some(ErrorClass::UpstreamStatus));
+        // The second answer is the client's, whatever it is.
+        let _ = ex.on(Event::Picked(EndpointId(1)), Tick(2));
+        let _ = ex.on(Event::Connected, Tick(2));
+        assert!(matches!(error(&mut ex), Action::Relay { .. }));
+        // No budget: the answer that is here goes to the client.
+        assert!(matches!(
+            denied.on(Event::RetryDenied, Tick(2)),
+            Action::Relay { .. }
+        ));
+        let end = denied.on(Event::ResponseEnd { reusable: true }, Tick(3));
+        let endpoint = EndpointId(0);
+        assert_eq!(
+            end,
+            Action::Finish {
+                endpoint,
+                reuse: true
+            }
+        );
+        // Never for what cannot be sent again, or when retries are off.
+        let off = pool(Pool::new(["10.0.0.1:80"]).retry(Retry::default().attempts(1)));
+        for (method, held, p) in [
+            (b"POST".as_slice(), true, &two()),
+            (b"PUT", false, &two()),
+            (b"GET", true, &off),
+        ] {
+            let mut ex = Exchange::new(method, held, p, Tick(0));
+            connected(&mut ex);
+            assert!(matches!(error(&mut ex), Action::Relay { .. }));
+        }
     }
 }

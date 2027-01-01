@@ -21,6 +21,9 @@
   endpoint that can take a request.
 - `EndpointHealth::websockets`; `Balancer::try_start`, `drain`, `restore`,
   `drained`, and `websockets`; `HealthTable::restore`.
+- `EndpointHealth::unproven`; `Balancer::choose`, `choose_proven`, `distrust`,
+  and `is_unproven`, with `core::Choice` and `core::Trial`;
+  `Exchange::is_repeatable`, `Event::UnprovenError`, and `Action::SecondTry`.
 
 ### Changed
 
@@ -28,6 +31,12 @@
   power of two choices see them, and `EndpointHealth::active` includes them.
 - A drain also holds for requests that still run on an older configuration,
   and for one that had picked the endpoint but not reached it.
+- A server that was added live, came back, or failed is unproven until it has
+  given five answers below 500. While the pool has proven servers, it gets
+  only requests that can be sent again, and one at a time until its first good
+  answer. When it answers such a request with 500 to 599, the request goes
+  once to a proven server, within the retry budget. `max_ejected(0)` turns
+  this off.
 - A WebSocket upgrade without a valid key or with another version than 13 is
   refused before the upstream is connected to.
 - While an endpoint drains, its connections close as their requests end

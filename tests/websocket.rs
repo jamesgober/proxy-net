@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-use proxy_net::{Pool, ProxyBuilder, Route, Running};
+use proxy_net::{Endpoint, Pool, ProxyBuilder, Route, Running};
 use ws_net::{AcceptPolicy, ClientHandshake, CloseCode, Message, blocking};
 
 /// A WebSocket upstream that echoes every data message, choosing `chat`
@@ -257,4 +257,31 @@ fn test_an_upgrade_that_cannot_be_accepted_never_reaches_the_upstream() {
     listener.set_nonblocking(true).expect("nonblocking");
     let waiting = listener.accept().map(|_| ()).map_err(|e| e.kind());
     assert_eq!(waiting, Err(std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn test_upgrades_skip_a_server_that_just_came_back() {
+    let (a, b) = (echo_upstream(), echo_upstream());
+    let running = ProxyBuilder::new()
+        .pool("app", Pool::new([a.to_string(), b.to_string()]))
+        .route(Route::any().to("app").websocket(true))
+        .build()
+        .expect("build")
+        .serve("127.0.0.1:0")
+        .expect("serve");
+    let h = running.handle();
+    let back = Endpoint::parse(&b.to_string()).expect("endpoint");
+    assert!(h.drain_endpoint("app", back.addr()) && h.restore_endpoint("app", back.addr()));
+    let addr = running.local_addr().expect("addr");
+    let open: Vec<_> = (0..4)
+        .map(|_| {
+            let s = TcpStream::connect(addr).expect("connect");
+            let hs = ClientHandshake::try_new().expect("handshake");
+            blocking::connect_with(s, "a.test", "/", &hs).expect("open")
+        })
+        .collect();
+    let pool = &h.health().pools[0];
+    let counts: Vec<u32> = pool.endpoints.iter().map(|e| e.websockets).collect();
+    assert_eq!(counts, [4, 0]);
+    drop(open);
 }

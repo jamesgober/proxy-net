@@ -14,7 +14,7 @@ use super::runtime::Runtime;
 use super::spare;
 use crate::core::{
     Action, BodyFacts, EndpointId, ErrorClass, Event, Exchange, FieldList, FieldSource,
-    ForwardFacts, LimitKind, Outcome, RefusalKind, Tick, is_idempotent, request_fields_in,
+    ForwardFacts, LimitKind, Outcome, RefusalKind, Tick, Trial, is_idempotent, request_fields_in,
     response_fields_in,
 };
 use crate::observe::{Counters, Finished};
@@ -180,6 +180,12 @@ pub struct Forward {
     over: bool,
     /// The endpoint whose adaptive limit admitted this attempt.
     admitted: Option<EndpointId>,
+    /// The endpoint chosen and counted for a second try, until it is picked.
+    next: Option<EndpointId>,
+    /// This attempt's endpoint is unproven while others are not.
+    unproven: bool,
+    /// The single place on an endpoint that has not answered well yet.
+    trial: Option<Trial>,
 }
 
 impl std::fmt::Debug for Forward {
@@ -213,6 +219,9 @@ impl Forward {
             conn: None,
             endpoint: None,
             balanced: None,
+            next: None,
+            unproven: false,
+            trial: None,
             deadline: now,
             out: spare::bytes(),
             started: now,
@@ -388,15 +397,15 @@ impl Forward {
                         .as_ref()
                         .map(|e| e.tried().to_vec())
                         .unwrap_or_default();
-                    // Counted from here, before anything is sent. A pick
-                    // that lost against a drain is made again.
-                    let picked = rt.pools.get(self.pool).and_then(|p| {
-                        loop {
-                            let id = p.balancer.pick(self.parts.key, &tried)?;
-                            if p.balancer.try_start(id) {
-                                return Some(id);
-                            }
-                        }
+                    // Counted from here, before anything is sent.
+                    let repeatable = self.exchange.as_ref().is_some_and(Exchange::is_repeatable);
+                    let picked = self.next.take().or_else(|| {
+                        let p = rt.pools.get(self.pool)?;
+                        let key = self.parts.key;
+                        let c = p.balancer.choose(key, &tried, repeatable, || rt.tick())?;
+                        self.unproven = c.unproven;
+                        self.trial = c.trial;
+                        Some(c.endpoint)
                     });
                     match picked {
                         Some(id) => {
@@ -458,6 +467,8 @@ impl Forward {
                             if let (Some(id), Some(p)) = (self.endpoint, rt.pools.get(self.pool)) {
                                 p.balancer.answered(id, status);
                             }
+                            // The body may take long: the next one may try.
+                            self.trial = None;
                             if let (Some(id), Some(cfg)) =
                                 (self.endpoint, rt.config.pool_at(self.pool))
                             {
@@ -465,7 +476,11 @@ impl Forward {
                                     rt.observer.response_head(e.addr(), status, took);
                                 }
                             }
-                            self.event(Event::ResponseHead(status))
+                            self.event(if self.unproven && (500..600).contains(&status) {
+                                Event::UnprovenError(status)
+                            } else {
+                                Event::ResponseHead(status)
+                            })
                         }
                         Err(ErrorClass::Timeout(_)) => self.timed_out(),
                         Err(c) => self.event(Event::UpstreamFailed(c)),
@@ -478,29 +493,36 @@ impl Forward {
                 Action::Retry { class } => {
                     self.head = None;
                     self.record_failure(class);
-                    self.drop_conn();
-                    if self.retry_held {
-                        if let Some(p) = rt.pools.get(self.pool) {
-                            p.budget.retry_finished();
-                        }
-                        self.retry_held = false;
-                    }
-                    let granted = rt
-                        .pools
-                        .get(self.pool)
-                        .is_some_and(|p| p.budget.try_retry());
-                    if granted {
-                        self.retry_held = true;
-                        Counters::add(&rt.counters.retries);
-                        if let (Some(id), Some(cfg)) = (self.endpoint, rt.config.pool_at(self.pool))
-                        {
-                            if let Some(e) = cfg.endpoints().get(id.index()) {
-                                let attempt = self.exchange.as_ref().map_or(1, Exchange::attempt);
-                                rt.observer.retry(e.addr(), class, attempt);
-                            }
-                        }
+                    if self.retry_granted(class) {
                         self.event(Event::RetryGranted)
                     } else {
+                        self.event(Event::RetryDenied)
+                    }
+                }
+                Action::SecondTry => {
+                    let mut tried: Vec<EndpointId> = self
+                        .exchange
+                        .as_ref()
+                        .map(|e| e.tried().to_vec())
+                        .unwrap_or_default();
+                    tried.extend(self.endpoint);
+                    // The other endpoint first: with none, or no budget, the
+                    // client gets the answer that is here.
+                    let next = rt
+                        .pools
+                        .get(self.pool)
+                        .and_then(|p| p.balancer.choose_proven(self.parts.key, &tried));
+                    let class = ErrorClass::UpstreamStatus;
+                    if next.is_some() && self.retry_granted(class) {
+                        self.head = None;
+                        self.record_failure(class);
+                        self.next = next;
+                        self.unproven = false;
+                        self.event(Event::RetryGranted)
+                    } else {
+                        if let (Some(id), Some(p)) = (next, rt.pools.get(self.pool)) {
+                            p.balancer.finished(id, 0);
+                        }
                         self.event(Event::RetryDenied)
                     }
                 }
@@ -511,6 +533,29 @@ impl Forward {
                 _ => return Err(self.fail(Failure::new(ErrorClass::UpstreamProtocol))),
             };
         }
+    }
+
+    /// Asks the retry budget, giving back what an earlier retry of this
+    /// request holds.
+    fn retry_granted(&mut self, class: ErrorClass) -> bool {
+        let rt = Arc::clone(&self.rt);
+        let Some(p) = rt.pools.get(self.pool) else {
+            return false;
+        };
+        if self.retry_held {
+            p.budget.retry_finished();
+        }
+        self.retry_held = p.budget.try_retry();
+        if self.retry_held {
+            Counters::add(&rt.counters.retries);
+            if let (Some(id), Some(cfg)) = (self.endpoint, rt.config.pool_at(self.pool)) {
+                if let Some(e) = cfg.endpoints().get(id.index()) {
+                    let attempt = self.exchange.as_ref().map_or(1, Exchange::attempt);
+                    rt.observer.retry(e.addr(), class, attempt);
+                }
+            }
+        }
+        self.retry_held
     }
 
     /// Feeds the passing of the current deadline.
@@ -874,7 +919,11 @@ impl Forward {
             self.answered_in = self.sent_at.map(|at| at.elapsed());
         }
         if let (Some(id), Some(p)) = (self.endpoint, self.rt.pools.get(self.pool)) {
-            if let Some(t) = p.health.record(id, Outcome::from(class), self.rt.tick()) {
+            let outcome = Outcome::from(class);
+            if outcome == Outcome::Failure {
+                p.balancer.distrust(id);
+            }
+            if let Some(t) = p.health.record(id, outcome, self.rt.tick()) {
                 self.rt.changed(self.pool, t);
             }
         }
@@ -887,6 +936,7 @@ impl Forward {
     /// time to the response head, not how fast the client sent or read.
     fn unbalance(&mut self) {
         self.drop_conn();
+        self.trial = None;
         self.sent_at = None;
         let latency = self
             .answered_in
@@ -905,6 +955,9 @@ impl Forward {
         }
         if let (Some(id), Some(p)) = (self.balanced.take(), self.rt.pools.get(self.pool)) {
             p.balancer.finished(id, latency.unwrap_or(0));
+        }
+        if let (Some(id), Some(p)) = (self.next.take(), self.rt.pools.get(self.pool)) {
+            p.balancer.finished(id, 0);
         }
     }
 

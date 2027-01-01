@@ -238,7 +238,8 @@ pub struct EndpointHealth { pub addr: EndpointAddr, pub state: EndpointState, pu
                             pub active: u32, pub open: u32, pub idle: u32, pub latency_ns: u64,
                             pub ramp: u32,    // slow-start share in percent, 100 when not ramping
                             pub adaptive_limit: Option<u32>,   // 0.7: the adaptive limit, when on
-                            pub failing: bool }   // 0.9.1: answers far more 5xx than the best endpoint
+                            pub failing: bool,   // 0.9.1: answers far more 5xx than the best endpoint
+                            pub unproven: bool }   // 0.10: back or added, and not five good answers yet
 pub struct ProxyStats { pub exchanges: u64, pub succeeded: u64, pub failed: u64, pub retries: u64,
                         pub refused: u64, pub desyncs: u64,
                         pub active: u64 }   // 0.8: exchanges in flight, at most Limits::max_exchanges
@@ -1225,6 +1226,11 @@ impl Balancer {
     pub fn hash(&self, bytes: &[u8]) -> u64;               // hash of a request key, this balancer's key
     pub fn refresh(&self, health: &HealthTable) -> usize;  // returns the number eligible
     pub fn pick(&self, key: Option<u64>, exclude: &[EndpointId]) -> Option<EndpointId>;
+    pub fn choose(&self, key: Option<u64>, tried: &[EndpointId], repeatable: bool,
+                  now: impl Fn() -> Tick) -> Option<Choice>;             // 0.10: picks and counts
+    pub fn choose_proven(&self, key: Option<u64>, tried: &[EndpointId]) -> Option<EndpointId>; // 0.10
+    pub fn distrust(&self, id: EndpointId);                // 0.10: added, came back, or failed
+    pub fn is_unproven(&self, id: EndpointId) -> bool;     // 0.10
     pub fn started(&self, id: EndpointId);
     pub fn answered(&self, id: EndpointId, status: u16);   // 0.9.1: what the endpoint answered
     pub fn is_failing(&self, id: EndpointId) -> bool;      // 0.9.1
@@ -1246,6 +1252,8 @@ impl Balancer {
 | `First` | the first eligible endpoint in order |
 
 `answered` (0.9.1) keeps each endpoint's share of 500 to 599 answers, a moving average with a weight of 1/32. While an endpoint's share is at least 25 points above that of the best eligible endpoint, `LeastConnections` and `PowerOfTwo` give it at most the share of its weight. The other policies do not look at how busy an endpoint is, so nothing changes for them.
+
+`choose` (0.10) picks as `pick` does, counts the exchange, and spares unproven endpoints what cannot be sent again: see [Health checks and ejection](OPERATIONS.md#health-checks-and-ejection) for the rule. `Choice { endpoint, unproven, trial }`: `unproven` says that a 500 to 599 from it may be tried again on a proven endpoint (`choose_proven`), and `trial` is the single place on an endpoint that has not given a good answer yet. Drop it when the response head arrived or the attempt ended; dropping gives the place back. `now` is called only while an endpoint is unproven. `pick` ignores the rule.
 
 The eligible set is the healthy endpoints of the lowest tier that has one. When the healthy share of the pool is below `Outlier::panic_below`, every endpoint that is not draining in the lowest tier is eligible instead. `exclude` (the endpoints a retry already tried) is honoured when another endpoint is eligible.
 
@@ -1444,15 +1452,16 @@ impl Exchange {
     pub fn is_over(&self) -> bool;
 }
 pub enum Event { Start, Picked(EndpointId), NoEndpoint, Connected, ConnectFailed(ErrorClass), Sent, Progress,
-                 ResponseHead(u16), ResponseEnd { reusable: bool }, UpstreamFailed(ErrorClass), ClientGone,
+                 ResponseHead(u16), UnprovenError(u16), ResponseEnd { reusable: bool }, UpstreamFailed(ErrorClass), ClientGone,
                  RetryGranted, RetryDenied, Tick }
 pub enum Action { Pick { attempt }, Connect { endpoint, deadline }, Send { deadline }, Wait { deadline },
-                  Relay { deadline }, Retry { class }, Backoff { endpoint, until }, Finish { endpoint, reuse },
+                  Relay { deadline }, Retry { class }, SecondTry, Backoff { endpoint, until }, Finish { endpoint, reuse },
                   Fail { class, status }, Nothing }
 ```
 
 Rules the machine holds (each covered by property tests and a fuzz target):
 
+- an unproven endpoint that answers 500 to 599 (`UnprovenError`, 0.10) gives `SecondTry`, once, under the rules of a retry: choose a proven endpoint, ask the budget, and answer `RetryGranted` or `RetryDenied`; when denied, the response that is here is relayed;
 - a retry is offered only when the body is held (`replayable`), before any response byte was relayed, after a retryable failure (connect, TLS, a reset before the response, a connect timeout, or a status in `Retry::on_status`), and within `Retry::attempts`; the caller asks the budget and answers `RetryGranted` or `RetryDenied`;
 - a failure while connecting is retried for any method, since the request never left the proxy (0.4); once the request may have reached the upstream, only idempotent methods are retried;
 - a timeout after the request was sent is never retried: the upstream may still be working on it;

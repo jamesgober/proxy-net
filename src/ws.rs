@@ -272,13 +272,10 @@ pub(crate) fn open(
         // Refused when the configuration was built; never in the clear.
         return Err(ErrorClass::Tls);
     }
-    let (id, hold) = loop {
-        let id = prt.balancer.pick(None, &[]).ok_or(ErrorClass::NoEndpoint)?;
-        // Lost against a drain: pick again.
-        if let Some(hold) = prt.balancer.hold_websocket(id) {
-            break (id, hold);
-        }
-    };
+    let (id, hold) = prt
+        .balancer
+        .choose_websocket(|| rt.tick())
+        .ok_or(ErrorClass::NoEndpoint)?;
     let endpoint = cfg
         .endpoints()
         .get(id.index())
@@ -400,6 +397,11 @@ pub(crate) fn open(
         Ok(_) => Outcome::Success,
         Err(c) => Outcome::from(*c),
     };
+    match outcome {
+        Outcome::Success => prt.balancer.answered(id, 101),
+        Outcome::Failure => prt.balancer.distrust(id),
+        Outcome::Neutral => {}
+    }
     if let Some(t) = prt.health.record(id, outcome, rt.tick()) {
         rt.changed(pool, t);
     }

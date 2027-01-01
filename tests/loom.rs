@@ -4,13 +4,18 @@
 #![cfg(proxy_net_loom)]
 
 use loom::sync::Arc;
+use loom::sync::atomic::{AtomicU32, Ordering};
 use loom::thread;
 use proxy_net::core::{Balancer, EndpointId, HealthTable, Outcome, RetryBudget, Tick};
-use proxy_net::{Outlier, Pool, PoolConfig, ProxyBuilder, Retry};
+use proxy_net::{Balance, Outlier, Pool, PoolConfig, ProxyBuilder, Retry};
 
 fn pool(o: Outlier) -> PoolConfig {
+    config(Pool::new(["10.0.0.1:80", "10.0.0.2:80"]).outlier(o))
+}
+
+fn config(p: Pool) -> PoolConfig {
     ProxyBuilder::new()
-        .pool("p", Pool::new(["10.0.0.1:80", "10.0.0.2:80"]).outlier(o))
+        .pool("p", p)
         .config()
         .expect("config")
         .pool("p")
@@ -100,4 +105,44 @@ fn loom_an_empty_endpoint_stays_empty() {
         }
         assert_eq!(b.drained(id), Some((u32::from(entered), 0)));
     });
+}
+
+/// Two requests and an endpoint that came back: one of them at most is there
+/// at a time, and the place is free when both are over. Every interleaving
+/// with up to three preemptions; without that bound it takes too long.
+#[test]
+fn loom_one_request_at_a_time_on_an_unproven_endpoint() {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(3);
+    model.check(|| {
+        // Both want the first one.
+        let two = Pool::new(["10.0.0.1:80", "10.0.0.2:80"]);
+        let p = config(two.balance(Balance::First));
+        let b = Arc::new(Balancer::new(&p));
+        let _ = b.refresh(&HealthTable::new(&p));
+        b.distrust(EndpointId(0));
+        let there = Arc::new(AtomicU32::new(0));
+        let other = {
+            let (b, there) = (Arc::clone(&b), Arc::clone(&there));
+            thread::spawn(move || one_request(&b, &there))
+        };
+        one_request(&b, &there);
+        other.join().expect("join");
+        for _ in 0..2 {
+            let c = b.choose(None, &[], true, || Tick(1)).expect("choice");
+            assert!(c.trial.is_some(), "the place is given back");
+        }
+    });
+}
+
+fn one_request(b: &Balancer, there: &AtomicU32) {
+    let c = b.choose(None, &[], true, || Tick(1)).expect("choice");
+    if c.trial.is_some() {
+        assert_eq!(there.fetch_add(1, Ordering::SeqCst), 0, "two at once");
+        let _ = there.fetch_sub(1, Ordering::SeqCst);
+    } else {
+        assert_eq!(c.endpoint, EndpointId(1));
+    }
+    drop(c.trial);
+    b.finished(c.endpoint, 0);
 }

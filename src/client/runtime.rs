@@ -219,8 +219,11 @@ impl Runtime {
                         balancer.adopt_count(EndpointId(j as u16), &r.count);
                     }
                 }
-                if carried.is_none() && old.is_some() && !p.slow_start().is_zero() {
-                    balancer.start_ramp(EndpointId(j as u16), now);
+                if carried.is_none() && old.is_some() {
+                    balancer.distrust(EndpointId(j as u16));
+                    if !p.slow_start().is_zero() {
+                        balancer.start_ramp(EndpointId(j as u16), now);
+                    }
                 }
                 let (kept, limit) = match carried {
                     Some((c, l)) => (Some(c), l),
@@ -365,8 +368,11 @@ impl Runtime {
                 EndpointState::Ejected { .. } | EndpointState::Unhealthy
             )
             || t.from == EndpointState::Draining;
-        if back && !cfg.slow_start().is_zero() {
-            rt.balancer.start_ramp(t.endpoint, self.tick());
+        if back {
+            rt.balancer.distrust(t.endpoint);
+            if !cfg.slow_start().is_zero() {
+                rt.balancer.start_ramp(t.endpoint, self.tick());
+            }
         }
         let _ = rt.balancer.refresh(&rt.health);
     }

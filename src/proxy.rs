@@ -236,6 +236,7 @@ impl ProxyHandle {
                                 .and_then(|a| a.get(i))
                                 .map(|l| l.limit()),
                             failing: p.balancer.is_failing(id),
+                            unproven: p.balancer.is_unproven(id),
                         }
                     })
                     .collect(),
@@ -523,4 +524,9 @@ pub struct EndpointHealth {
     /// the pool, so that least connections and power of two choices give it
     /// at most its weight's share (0.9.1).
     pub failing: bool,
+    /// It was added, came back, or failed, and has not given five answers
+    /// below 500 since. While the pool has proven endpoints, this one gets
+    /// repeatable requests only, and one at a time until its first good
+    /// answer (0.10).
+    pub unproven: bool,
 }
