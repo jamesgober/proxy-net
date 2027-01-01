@@ -20,20 +20,17 @@ mod health;
 mod path;
 pub(crate) mod route;
 mod tick;
+mod write;
 
 pub use balance::Balancer;
 pub use budget::{RetryBudget, is_idempotent};
 pub use class::{ErrorClass, LimitKind, Outcome, RefusalKind, TimeoutKind};
 pub use exchange::{Action, Event, Exchange};
-pub use fields::FieldList;
-#[cfg(feature = "client")]
-pub(crate) use fields::FieldSource;
+pub use fields::{FieldList, FieldSource};
 pub use forward::{
     BodyFacts, FRAME_FIELD, ForwardFacts, detect_loop, request_fields, response_fields,
     rewrite_target,
 };
-#[cfg(feature = "client")]
-pub(crate) use forward::{request_fields_in, response_fields_in};
 pub use health::{EndpointId, EndpointState, HealthTable, Transition};
 pub use path::{check_path, check_request};
 pub use route::{CompiledRoute, PathRewrite, RouteMatch, RouteTable};
