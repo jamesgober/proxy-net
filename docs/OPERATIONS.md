@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.9.1`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
+> status means. Version `0.9.2`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.
@@ -416,6 +416,11 @@ What is kept across a change (D-044 to D-047):
   checks run again. A request already being forwarded is never routed again.
 - The observer, the connector, and the counters stay.
 - Drained endpoints stay drained while they are configured.
+
+Changes run one at a time, each on the result of the one before, so two made
+at the same moment both hold (0.9.2, D-097). A discovery answer that arrives
+after a reload counts only if the pool still uses that source, and under the
+allowlist it has then.
 
 There is no call that ends a drain. To take an endpoint out for a while and
 bring it back, drain it, remove it with `set_endpoints` once its exchanges

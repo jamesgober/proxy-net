@@ -283,6 +283,11 @@ impl Runtime {
     /// Reports a health change, starts a slow-start ramp when an endpoint
     /// comes back, and refreshes the pool's eligible set.
     pub(crate) fn changed(&self, pool: usize, t: Transition) {
+        self.apply(pool, t);
+        self.report(pool, t);
+    }
+
+    fn apply(&self, pool: usize, t: Transition) {
         let (Some(rt), Some(cfg)) = (self.pools.get(pool), self.config.pool_at(pool)) else {
             return;
         };
@@ -295,6 +300,14 @@ impl Runtime {
             rt.balancer.start_ramp(t.endpoint, self.tick());
         }
         let _ = rt.balancer.refresh(&rt.health);
+    }
+
+    /// Tells the observer, which may change the proxy from there: never
+    /// called while `Shared::changes` is held.
+    fn report(&self, pool: usize, t: Transition) {
+        let Some(cfg) = self.config.pool_at(pool) else {
+            return;
+        };
         if let Some(e) = cfg.endpoints().get(t.endpoint.index()) {
             self.observer
                 .health_changed(cfg.name(), e.addr(), t.from, t.to);
@@ -334,6 +347,9 @@ impl Runtime {
 pub(crate) struct Shared {
     current: RwLock<Arc<Runtime>>,
     builder: Mutex<ProxyBuilder>,
+    /// Held for the whole of a live change, so that each one starts from the
+    /// result of the one before. Taken before the other locks here.
+    changes: Mutex<()>,
     drained: Mutex<Vec<(Box<str>, EndpointAddr)>>,
     pub listener: OnceLock<SocketAddr>,
     pub counters: Arc<Counters>,
@@ -363,6 +379,7 @@ impl Shared {
             counters: Arc::clone(&runtime.counters),
             current: RwLock::new(Arc::new(runtime)),
             builder: Mutex::new(builder),
+            changes: Mutex::new(()),
             drained: Mutex::new(Vec::new()),
             listener: OnceLock::new(),
             observer,
@@ -387,35 +404,60 @@ impl Shared {
     /// started with.
     pub(crate) fn reload(&self, builder: ProxyBuilder) -> Result<(), crate::ConfigError> {
         let builder = super::super::proxy::discover(builder, &*self.observer);
-        self.swap(builder)
+        self.change(|_| Ok(Some(builder)))
     }
 
-    /// As `reload`, keeping the endpoints the builder holds (no discovery).
-    pub(crate) fn swap(&self, builder: ProxyBuilder) -> Result<(), crate::ConfigError> {
+    /// One live change: `f` gets the current configuration and gives the one
+    /// to run, or `None` for no change. No other change runs in between.
+    pub(crate) fn change(
+        &self,
+        f: impl FnOnce(ProxyBuilder) -> Result<Option<ProxyBuilder>, crate::ConfigError>,
+    ) -> Result<(), crate::ConfigError> {
+        let held = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(builder) = f(self.builder())? else {
+            return Ok(());
+        };
+        let (next, drained) = self.swap(builder)?;
+        drop(held);
+        for (pool, t) in drained {
+            next.report(pool, t);
+        }
+        Ok(())
+    }
+
+    /// Runs `builder` in place of the current configuration; the caller holds
+    /// `changes`. Returns what it runs and the drains to report.
+    fn swap(&self, builder: ProxyBuilder) -> Result<(Arc<Runtime>, Drains), crate::ConfigError> {
         let config = builder.clone().config()?;
         let old = self.runtime();
-        let next = Runtime::new(
+        let next = Arc::new(Runtime::new(
             config,
             self.connector.as_ref(),
             Arc::clone(&self.observer),
             Arc::clone(&self.counters),
             Some(&old),
             self.listener.get().copied(),
-        )?;
+        )?);
         next.apply_caps();
         // A drain lasts while the endpoint is configured: one the new
         // configuration no longer has is forgotten, so adding it back later
         // starts it fresh (D-082).
+        let mut drains = Drains::new();
         self.drained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(pool, addr)| mark_drained(&next, pool, addr));
+            .retain(|(pool, addr)| match mark_drained(&next, pool, addr) {
+                Some(t) => {
+                    drains.extend(t);
+                    true
+                }
+                None => false,
+            });
         *self.builder.lock().unwrap_or_else(PoisonError::into_inner) = builder;
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
-        Ok(())
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        Ok((next, drains))
     }
 
-    /// A copy of the current builder.
     /// True when any pool has a discovery source, checked without copying
     /// the configuration.
     pub(crate) fn discovers(&self) -> bool {
@@ -425,6 +467,7 @@ impl Shared {
             .discovers()
     }
 
+    /// A copy of the current builder.
     pub(crate) fn builder(&self) -> ProxyBuilder {
         self.builder
             .lock()
@@ -434,15 +477,20 @@ impl Shared {
 
     /// Marks an endpoint draining now and after later reloads.
     pub(crate) fn drain(&self, pool: &str, addr: &EndpointAddr) -> bool {
+        let held = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
         let rt = self.runtime();
-        let found = mark_drained(&rt, pool, addr);
-        if found {
-            self.drained
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((pool.into(), addr.clone()));
+        let Some(changed) = mark_drained(&rt, pool, addr) else {
+            return false;
+        };
+        self.drained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((pool.into(), addr.clone()));
+        drop(held);
+        if let Some((pool, t)) = changed {
+            rt.report(pool, t);
         }
-        found
+        true
     }
 
     /// Re-applies the listener address to the current runtime (after
@@ -450,28 +498,32 @@ impl Shared {
     #[cfg_attr(not(feature = "serve"), allow(dead_code))]
     pub(crate) fn set_listener(&self, addr: SocketAddr) {
         let _ = self.listener.set(addr);
-        let builder = self.builder();
-        let _ = self.swap(builder);
+        let _ = self.change(|current| Ok(Some(current)));
     }
 }
 
-fn mark_drained(rt: &Runtime, pool: &str, addr: &EndpointAddr) -> bool {
-    let Some(p) = rt.config.pools().iter().position(|p| p.name() == pool) else {
-        return false;
-    };
-    let Some(i) = rt.config.pools()[p]
+/// Endpoints that began to drain, by pool.
+type Drains = Vec<(usize, Transition)>;
+
+/// Drains the endpoint `addr` of `pool`, without telling the observer. `None`
+/// when `rt` has no such endpoint, `Some(None)` when it drained already.
+fn mark_drained(
+    rt: &Runtime,
+    pool: &str,
+    addr: &EndpointAddr,
+) -> Option<Option<(usize, Transition)>> {
+    let p = rt.config.pools().iter().position(|p| p.name() == pool)?;
+    let i = rt.config.pools()[p]
         .endpoints()
         .iter()
-        .position(|e| e.addr() == addr)
-    else {
-        return false;
-    };
+        .position(|e| e.addr() == addr)?;
     let id = EndpointId(i as u16);
-    if let Some(t) = rt.pools[p].health.drain(id) {
-        rt.changed(p, t);
+    let began = rt.pools[p].health.drain(id).map(|t| (p, t));
+    if let Some((p, t)) = began {
+        rt.apply(p, t);
     }
     if let Some(c) = rt.pools[p].conns.get(i) {
         c.close_idle();
     }
-    true
+    Some(began)
 }

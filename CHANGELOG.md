@@ -13,6 +13,19 @@
 
 ---
 
+## [0.9.2] - 2027-01-01
+
+### Fixed
+
+- Live changes made at the same moment (`reload`, `set_endpoints`,
+  `drain_endpoint`, a discovery refresh) could undo each other. They run one
+  at a time now, each on the result of the one before.
+- A discovery answer asked for before a reload could replace what the reload
+  set. It counts only while the pool still uses that source, and under the
+  pool's current allowlist.
+
+---
+
 ## [0.9.1] - 2027-01-01
 
 ### Added

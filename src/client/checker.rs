@@ -10,6 +10,7 @@ use std::vec::Vec;
 
 use http_net::{ClientConn, ClientEvent, Request};
 
+use super::discovery::{DiscoverySlot, allowed};
 use super::runtime::{Runtime, Shared};
 use crate::core::{EndpointId, ErrorClass, TimeoutKind, Transition};
 use crate::pool::CheckKind;
@@ -222,7 +223,7 @@ fn refresh_discovery(shared: &Shared, refresh: &mut Vec<(Box<str>, Instant)>) {
     }
     let builder = shared.builder();
     let now = Instant::now();
-    let mut changed: Vec<(Box<str>, Vec<crate::Endpoint>)> = Vec::new();
+    let mut changed: Vec<(Box<str>, DiscoverySlot, Vec<crate::Endpoint>)> = Vec::new();
     let rt = shared.runtime();
     let _ = builder.clone().map_pools(|name, pool| {
         let Some(slot) = pool.discovery_slot().cloned() else {
@@ -244,7 +245,7 @@ fn refresh_discovery(shared: &Shared, refresh: &mut Vec<(Box<str>, Instant)>) {
         next.1 = now + every;
         match slot.0.endpoints() {
             Ok(found) => {
-                let kept = super::discovery::allowed(found, pool.allowlist());
+                let kept = allowed(found.clone(), pool.allowlist());
                 if kept.is_empty() {
                     shared
                         .observer
@@ -258,7 +259,7 @@ fn refresh_discovery(shared: &Shared, refresh: &mut Vec<(Box<str>, Instant)>) {
                                 .all(|(a, b)| a.addr() == b.addr())
                     });
                     if !same {
-                        changed.push((name.into(), kept));
+                        changed.push((name.into(), slot, found));
                     }
                 }
             }
@@ -266,15 +267,26 @@ fn refresh_discovery(shared: &Shared, refresh: &mut Vec<(Box<str>, Instant)>) {
         }
         pool
     });
-    for (name, endpoints) in changed {
-        let next = shared.builder().map_pools(|n, p| {
-            if n == &*name {
-                p.with_endpoints(&endpoints)
-            } else {
-                p
-            }
+    for (name, slot, found) in changed {
+        // Asking may have taken seconds. The answer counts only while the
+        // pool still takes its endpoints from this source, and under the
+        // allowlist it has now.
+        let done = shared.change(|current| {
+            let mut ours = false;
+            let next = current.map_pools(|n, p| {
+                if n != &*name || p.discovery_slot() != Some(&slot) {
+                    return p;
+                }
+                let kept = allowed(found.clone(), p.allowlist());
+                if kept.is_empty() {
+                    return p;
+                }
+                ours = true;
+                p.with_endpoints(&kept)
+            });
+            Ok(ours.then_some(next))
         });
-        if let Err(e) = shared.swap(next) {
+        if let Err(e) = done {
             shared.observer.discovery_failed(&name, &e.to_string());
         }
     }
