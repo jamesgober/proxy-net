@@ -815,7 +815,13 @@ What to know:
 - The counters start at 0 with the process and run across live changes. An
   endpoint that was removed and added back starts again at 0, unless
   something still ran on it.
-- The cost is a few additions in memory per request.
+- The cost is a few additions in memory per request, no allocation. Measured
+  with a loop that counts five million requests and does nothing else: 26 ns
+  per request on a Windows desktop and 36 ns on Linux in CI with one thread.
+  The worst case is two threads doing this at once on one endpoint: 78 to
+  114 ns, and 225 ns in CI. That is over the limit of 100 ns per request that
+  was set for it. Requests that also use the network rarely count at the same
+  moment.
 
 ## What to watch
 
