@@ -15,6 +15,7 @@ use serve_net::{
 
 use crate::client::forward::{Failure, Forward, RequestParts};
 use crate::client::runtime::{Runtime, Shared};
+use crate::client::spare;
 use crate::config::ProxyBuilder;
 use crate::core::{
     BodyFacts, ErrorClass, LimitKind, RefusalKind, RouteMatch, check_request, detect_loop,
@@ -24,7 +25,7 @@ use crate::pool::{HashKey, Pool};
 use crate::proxy::ProxyError;
 use crate::proxy::{Proxy, ProxyHandle};
 
-/// The most reply fields serve-net 0.8 writes; a response with more is
+/// The most reply fields serve-net writes; a response with more is
 /// answered 502 rather than sent incomplete.
 const MAX_REPLY_FIELDS: usize = 64;
 
@@ -107,6 +108,10 @@ impl Proxy {
     /// The serve-net service of this proxy, to mount in a serve-net server
     /// of your own. It needs blocking workers (`Workers::blocking`) and a
     /// body limit at least `Limits::max_request_body`; see [`Proxy::serve`].
+    ///
+    /// Over HTTP/2 (serve-net's `h2` feature) the requests of one connection
+    /// share its worker and are forwarded in turn: one that waits for its
+    /// upstream holds up the others.
     pub fn service(&self) -> ProxyService {
         ProxyService {
             shared: Arc::clone(&self.shared),
@@ -134,7 +139,7 @@ impl Proxy {
     /// let proxy = proxy_net::ProxyBuilder::new()
     ///     .pool("app", proxy_net::Pool::new(["10.0.0.1:80"]))
     ///     .build()?;
-    /// let running = proxy.serve_with("0.0.0.0:8080", proxy_net::Inbound::new().max_per_source(224))?;
+    /// let running = proxy.serve_with("0.0.0.0:8080", proxy_net::Inbound::new().max_per_source(192))?;
     /// # Ok(()) }
     /// ```
     ///
@@ -217,7 +222,7 @@ impl Proxy {
 /// // Behind a load balancer on 10.0.0.0/24 that sends X-Forwarded-For.
 /// let trusted = TrustedProxies::parse("10.0.0.0/24").expect("a CIDR");
 /// let behind = proxy_net::Inbound::new()
-///     .max_per_source(224)
+///     .max_per_source(192)
 ///     .ingress(Ingress::Proxy(ProxySource::forwarded_for(trusted)));
 /// # let _ = behind;
 /// ```
@@ -238,7 +243,7 @@ impl Default for Inbound {
 
 impl Inbound {
     /// 256 workers, 16 connections per source, and serve-net's own cap on
-    /// connections (the workers less their headroom).
+    /// connections (three quarters of the workers).
     #[must_use]
     pub const fn new() -> Inbound {
         Inbound {
@@ -291,9 +296,10 @@ impl Inbound {
     }
 
     /// The most connections open at once from one address (IPv4) or one
-    /// /64 (IPv6). At most the connection cap: `max_connections`, or the
-    /// workers less serve-net's headroom (224 of 256); above it the server
-    /// refuses to start (`Serve`, naming `max_per_source`).
+    /// /64 (IPv6). Useful up to the connection cap: `max_connections`, or
+    /// three quarters of the workers (192 of 256), past which a client is
+    /// answered 503. Above the workers themselves the server refuses to
+    /// start (`Serve`, naming `max_per_source`).
     #[must_use]
     pub const fn max_per_source(mut self, n: u32) -> Inbound {
         self.max_per_source = n;
@@ -358,12 +364,29 @@ struct Current {
 impl Drop for Current {
     fn drop(&mut self) {
         let _ = self.counters.active.fetch_sub(1, Ordering::Relaxed);
-        crate::client::spare::give_bytes(core::mem::take(&mut self.buf));
+        spare::give_bytes(core::mem::take(&mut self.buf));
+    }
+}
+
+impl Current {
+    fn is(&self, env: &Envelope) -> bool {
+        self.connection == env.connection() && self.seq == env.seq()
     }
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+    /// The exchanges of the connection this worker serves. Over HTTP/1.1
+    /// there is one at a time; over HTTP/2 (a serve-net server of the
+    /// program's own) the calls of several streams take turns, and each must
+    /// find its own exchange.
+    static CURRENT: RefCell<Vec<Current>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Ends the exchange of the request `env` names, if it is still here.
+fn forget(slots: &mut Vec<Current>, env: &Envelope) {
+    if let Some(i) = slots.iter().position(|c| c.is(env)) {
+        drop(slots.swap_remove(i));
+    }
 }
 
 fn host_of<'a>(head: &HttpHead<'a>) -> &'a [u8] {
@@ -404,7 +427,7 @@ impl ProxyService {
             }
             _ => None,
         });
-        let mut fields = crate::client::spare::list();
+        let mut fields = spare::list();
         for (n, v) in head.headers() {
             fields.push(n, v);
         }
@@ -597,17 +620,43 @@ impl HttpService for ProxyService {
 
     fn call(&self, request: &HttpRequest<'_>, env: &Envelope, reply: &mut HttpReply) -> Outcome {
         let rt = self.shared.runtime();
-        let fresh = CURRENT.with(|cell| {
-            !cell
-                .borrow()
-                .as_ref()
-                .is_some_and(|c| c.connection == env.connection() && c.seq == env.seq())
-        });
+        let (piece, last): (&[u8], bool) = match request.body() {
+            HttpBody::Chunk { bytes, last } => (bytes, last),
+            HttpBody::Full(b) => (b, true),
+            _ => (&[], true),
+        };
+        let fresh = CURRENT.with(|cell| !cell.borrow().iter().any(|c| c.is(env)));
         if fresh {
             let (route, pool) = match self.resolve(&rt, request.head(), env.user_word()) {
                 Ok(found) => found,
                 Err(f) => return ProxyService::answer(f, reply),
             };
+            let mut parts = self.parts(&rt, request.head(), pool);
+            // Over HTTP/2 a body needs no `Content-Length`, so the head may
+            // not have announced this one: the check for a body where none
+            // is allowed runs now, and the upstream gets it chunked.
+            if matches!(parts.body, BodyFacts::None) && !(last && piece.is_empty()) {
+                let head = request.head();
+                let checked = rt.config.routes().get(route).map_or(Ok(()), |r| {
+                    check_request(
+                        head.method_str().as_bytes(),
+                        head.path().as_bytes(),
+                        true,
+                        r,
+                    )
+                });
+                if let Err(class) = checked {
+                    Counters::add(&rt.counters.refused);
+                    rt.observer.refused(class);
+                    let failure = Failure {
+                        class,
+                        status: class.status().or(Some(400)),
+                    };
+                    spare::give_list(core::mem::take(&mut parts.fields));
+                    return ProxyService::answer(failure, reply);
+                }
+                parts.body = BodyFacts::Chunked;
+            }
             // A place under `Limits::max_exchanges`, given back when
             // `Current` drops (the exchange ended, or `done` cleared it).
             let counters = Arc::clone(&self.shared.counters);
@@ -615,43 +664,38 @@ impl HttpService for ProxyService {
             if counters.active.fetch_add(1, Ordering::Relaxed) >= max {
                 let _ = counters.active.fetch_sub(1, Ordering::Relaxed);
                 Counters::add(&counters.refused);
+                spare::give_list(core::mem::take(&mut parts.fields));
                 let failure = Failure {
                     class: ErrorClass::Limit(LimitKind::Exchanges),
                     status: Some(503),
                 };
                 return ProxyService::answer(failure, reply);
             }
-            let forward = Forward::new(
-                Arc::clone(&rt),
-                route,
-                pool,
-                self.parts(&rt, request.head(), pool),
-            );
+            let forward = Forward::new(Arc::clone(&rt), route, pool, parts);
             CURRENT.with(|cell| {
-                *cell.borrow_mut() = Some(Current {
+                let mut slots = cell.borrow_mut();
+                // A blocking worker serves one connection at a time, so
+                // nothing of another one is still wanted.
+                slots.retain(|c| c.connection == env.connection());
+                slots.push(Current {
                     connection: env.connection(),
                     seq: env.seq(),
                     forward,
                     relaying: false,
                     counters,
                     sized: None,
-                    buf: crate::client::spare::bytes(),
+                    buf: spare::bytes(),
                 });
             });
         }
         CURRENT.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let Some(current) = slot.as_mut() else {
+            let mut slots = cell.borrow_mut();
+            let Some(current) = slots.iter_mut().find(|c| c.is(env)) else {
                 return Outcome::Close;
             };
             if !current.relaying {
-                let (bytes, last): (&[u8], bool) = match request.body() {
-                    HttpBody::Chunk { bytes, last } => (bytes, last),
-                    HttpBody::Full(b) => (b, true),
-                    _ => (&[], true),
-                };
-                if let Err(f) = current.forward.push_body(bytes, last) {
-                    *slot = None;
+                if let Err(f) = current.forward.push_body(piece, last) {
+                    forget(&mut slots, env);
                     return ProxyService::answer(f, reply);
                 }
                 if !last {
@@ -660,12 +704,12 @@ impl HttpService for ProxyService {
                 let start = match current.forward.response() {
                     Ok(start) => start,
                     Err(f) => {
-                        *slot = None;
+                        forget(&mut slots, env);
                         return ProxyService::answer(f, reply);
                     }
                 };
                 if start.fields.len() > MAX_REPLY_FIELDS {
-                    *slot = None;
+                    forget(&mut slots, env);
                     let _ = reply.text(502, "the upstream's response head is too large");
                     return Outcome::Done;
                 }
@@ -674,11 +718,11 @@ impl HttpService for ProxyService {
                 for (name, value) in start.fields.iter() {
                     let _ = reply.header(name, value);
                 }
-                crate::client::spare::give_list(start.fields);
+                spare::give_list(start.fields);
                 if !start.has_body {
                     let mut ignored = Vec::new();
                     let _ = current.forward.read_body(&mut ignored, 0);
-                    *slot = None;
+                    forget(&mut slots, env);
                     return Outcome::Done;
                 }
                 current.relaying = true;
@@ -693,14 +737,14 @@ impl HttpService for ProxyService {
                     };
                     let _ = stream.send(&current.buf);
                     if ended {
-                        *slot = None;
+                        forget(&mut slots, env);
                         Outcome::Done
                     } else {
                         Outcome::More
                     }
                 }
                 Err(_) => {
-                    *slot = None;
+                    forget(&mut slots, env);
                     Outcome::Close
                 }
             }
@@ -708,15 +752,12 @@ impl HttpService for ProxyService {
     }
 
     fn done(&self, env: &Envelope, _finished: &serve_net::Finished) {
-        CURRENT.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot
-                .as_ref()
-                .is_some_and(|c| c.connection == env.connection() && c.seq == env.seq())
-            {
-                *slot = None;
-            }
-        });
+        CURRENT.with(|cell| forget(&mut cell.borrow_mut(), env));
+    }
+
+    fn reads_replied_at(&self) -> bool {
+        // `done` does not look at it, which saves serve-net a clock read.
+        false
     }
 }
 

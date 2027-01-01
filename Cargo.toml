@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "proxy-net"
-version = "0.8.0"
+version = "0.9.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -84,19 +84,19 @@ ws = ["serve", "serve-net/ws", "dep:ws-net"]
 # #################################
 [dependencies]
 # Field grammar: list parsing (Connection, Via) and Forwarded writing. 0.7
-# is the version http-net 0.10 pins, so the two agree when http-net joins.
+# is the version http-net 0.10 pins, so both use one copy.
 parse-net = { version = "0.7", default-features = false, features = ["alloc"] }
 # The upstream HTTP/1.1 client (`ClientConn`), sans-IO.
 http-net = { version = "0.10", default-features = false, optional = true }
 # Outbound TCP connections, deadlines, and the PROXY encoders.
-net-io = { version = "0.8.1", default-features = false, features = ["proxy"], optional = true }
+net-io = { version = "0.8.14", default-features = false, features = ["proxy"], optional = true }
 # The inbound engine.
-serve-net = { version = "0.10.1", default-features = false, features = ["http1"], optional = true }
+serve-net = { version = "0.12.9", default-features = false, features = ["http1"], optional = true }
 # TLS to upstreams. Its net-io seam is off: proxy-net drives the stream over
 # its own net-io connection.
-tls-net = { version = "0.10", default-features = false, features = ["aws-lc", "webpki-roots"], optional = true }
+tls-net = { version = "0.13.1", default-features = false, features = ["aws-lc", "webpki-roots"], optional = true }
 # The upstream side of the WebSocket bridge.
-ws-net = { version = "0.10", default-features = false, features = ["std"], optional = true }
+ws-net = { version = "0.10.1", default-features = false, features = ["std"], optional = true }
 
 
 # Model-checking the lock-free core (tests/loom.rs); only with
@@ -112,6 +112,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(proxy_net_loom)"] }
 # #################################
 [dev-dependencies]
 proptest = "1"
+# HTTP/2 to the proxy's service on a server of the program's own
+# (tests/http2.rs).
+serve-net = { version = "0.12.9", default-features = false, features = ["h2"] }
 
 
 # RELEASE PROFILE

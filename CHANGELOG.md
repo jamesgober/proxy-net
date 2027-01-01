@@ -11,6 +11,35 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Observer::health_check_discarded`: a health check noticed its timeout long
+  after the deadline, so it was left out.
+- The proxy's service (`Proxy::service`) works on a serve-net server that
+  also speaks HTTP/2. Requests that share a connection are forwarded in turn.
+
+### Changed
+
+- serve-net 0.12.9, net-io 0.8.14, tls-net 0.13.1, ws-net 0.10.1. net-io,
+  http-net, and ws-net are each in the build once. A program that mounts
+  `ProxyService` on its own serve-net server moves to serve-net 0.12 with it.
+- By default 192 clients are served at once, down from 224: serve-net keeps a
+  quarter of the 256 workers to answer the clients past that with a 503.
+  `Inbound::workers` or `Inbound::max_connections` sets another number.
+- Stopping the proxy gives an open WebSocket until the end of the drain to
+  answer the close. Before, it had 250 ms.
+- On Linux, net-io installs a signal handler that does nothing, on the
+  highest realtime signal without one, to wake its workers. A program that
+  uses that signal itself installs its handler first.
+
+### Fixed
+
+- A health check that came back long after its own deadline counted as a
+  failure, so a host short of CPU took healthy endpoints out. Such a check is
+  left out now, at most `fall` times in a row.
+- A request pipelined behind a reply that filled the relay buffer exactly
+  waited until the client sent more (fixed in serve-net 0.12.8).
+
 ---
 
 ## [0.8.0] - 2026-12-04

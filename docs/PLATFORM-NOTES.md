@@ -38,13 +38,10 @@
 - **Tested on.** CI runs every test on Linux, macOS, and Windows, on Rust
   stable and 1.85 (the MSRV), with default, all, and no default features. The
   24-hour soaks ran on Linux and on Windows ([`SECURITY.md`](./SECURITY.md)).
-- **Two copies of net-io.** serve-net 0.10.1 is built on net-io 0.7.3, and
-  proxy-net's upstream side on net-io 0.8.1. The client side (the listener,
-  client connections, the blocking workers) behaves as net-io 0.7 describes;
-  upstream connections behave as net-io 0.8 describes. No type crosses between
-  the two copies (PLAN G-7). With the `ws` feature, ws-net 0.9 (serve-net's)
-  and 0.10 (proxy-net's) are both in the build, and with them parse-net 0.9.3
-  beside the 0.7.0 that proxy-net and http-net use.
+- **One copy of each network library.** From 0.9 net-io, http-net, and ws-net
+  are each in the build once, shared with serve-net. With the `ws` feature
+  parse-net is there twice: 0.7.0, which http-net pins and proxy-net uses, and
+  0.9.3 for ws-net. No type crosses between the two (PLAN G-7).
 - **Blocking workers.** The service waits on the upstream inside serve-net's
   call, so it needs serve-net's blocking driver until serve-net can park a
   streamed reply (PLAN G-1, D-005). The blocking driver serves each connection
@@ -61,8 +58,9 @@
   per CPU ([`PERFORMANCE.md`](./PERFORMANCE.md)). The reactor path closes this
   and waits on serve-net G-1 and net-io G-11 (D-065).
 - **Caps.** With no `Inbound::max_connections`, serve-net's soft cap on the
-  blocking driver is the pool less its headroom: 224 of 256 threads.
-  Connections above it get the busy refusal. As the pool fills, serve-net
+  blocking driver is three quarters of the pool: 192 of 256 threads (224
+  before 0.9). Connections above it get the busy refusal; the other threads
+  write those. As the pool fills, serve-net
   shortens keep-alive and then closes it, so clients see more new connections
   under load. The per-source cap is 16 connections per IPv4 address or IPv6
   /64 by default (`Inbound::max_per_source`).
@@ -114,6 +112,11 @@
   one-connection numbers there are not representative (74 us at p50 direct,
   without the proxy). At 64 connections proxy-net served 431,000 requests per
   second there.
+- **A signal handler for wake-ups.** net-io installs a handler that does
+  nothing on the highest realtime signal that has none, once per process, and
+  uses it to wake a blocking worker out of a receive (net-io 0.8.13, in
+  proxy-net from 0.9). It never replaces a handler, so a program that uses
+  that signal installs its own first.
 
 ---
 
@@ -148,13 +151,10 @@
   blocking driver is non-blocking and every wait is `WSAPoll` on the socket
   and the worker's wake channel. A keep-alive round trip is three system calls
   (`WSAPoll`, `recv`, `send`).
-- **Wake channels hold ports.** Each blocking worker's wake channel is a
-  loopback UDP socket, which holds one ephemeral port: 256 workers hold 256
-  ports. net-io 0.8 also gives each thread that waits on a `TcpConnection` of
-  its own a wake channel, so the workers that forward to upstreams, and the
-  health checker, hold one more each. A host running many servers at 256
-  threads can run out of ports or buffer space (error 10055, `WSAENOBUFS`).
-  Size `Inbound::workers` to the load.
+- **Wake channels hold no port.** A worker's wake channel is an AF_UNIX
+  connection from the process to itself (net-io 0.8.9, in proxy-net from 0.9).
+  Before, each was a loopback UDP socket that held an ephemeral port. Where
+  AF_UNIX is missing (before Windows 10 1803) the UDP socket is still used.
 - **TIME_WAIT and loopback.** Windows drops a SYN whose four-tuple matches one
   of its own `TIME_WAIT` entries, before the listen queue sees it, so on a
   host with many short loopback connections a connect can sit in `SYN_SENT`
@@ -178,9 +178,10 @@
   single checks took 3.2 s and 5.2 s against a 250 ms timeout while the
   origins answered within a millisecond of receiving them: healthy endpoints
   failed checks, and the pool fell below its panic threshold. Linux and macOS
-  runners under the same test did not show it. Keep CPU headroom on a proxy
-  host, and `fall` at 2 or more so one late check does not take an endpoint
-  out (0.8, D-087's `Observer::health_checked` shows each check's time).
+  runners under the same test did not show it. From 0.9 a check
+  that notices its timeout long after the deadline does not count against the
+  endpoint (D-090), and `Observer::health_check_discarded` reports it: a proxy
+  that reports them needs more CPU.
 - **What the soak saw.** The 24-hour Windows soak passed (524 million
   requests, none stuck, no unexpected status, live heap growth 6.2% over the
   second half) with 107 connects refused by the load generator's own port

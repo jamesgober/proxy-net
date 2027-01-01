@@ -78,7 +78,8 @@
 - [x] An upstream WebSocket close reaches the client at once (G-14, D-083).
 
 ## v0.9.0 - Beta
-- [ ] A check that returns long after its own deadline is evidence that the proxy's host starved the checker, not that the endpoint failed (seen on Windows CI: checks of 3.2 s and 5.2 s against a 250 ms timeout while the origins answered at once; `docs/PLATFORM-NOTES.md`). Decide whether such a check counts as no result instead of a failure, with a test that starves the checker; passive health still sees an endpoint that really fails.
+- [x] Current versions of our network libraries: serve-net 0.12.9, net-io 0.8.14, tls-net 0.13.1, ws-net 0.10.1 (D-089).
+- [x] (Decided in D-090: left out, at most `fall` times in a row.) A check that returns long after its own deadline is evidence that the proxy's host starved the checker, not that the endpoint failed (seen on Windows CI: checks of 3.2 s and 5.2 s against a 250 ms timeout while the origins answered at once; `docs/PLATFORM-NOTES.md`). Decide whether such a check counts as no result instead of a failure, with a test that starves the checker; passive health still sees an endpoint that really fails.
 - [ ] A Unix-socket upstream (D-088): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamRefused` and an observer event, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.
 - [ ] API frozen except for simplicity fixes; a 72-hour soak; an adversarial review with every finding fixed test-first.
 
