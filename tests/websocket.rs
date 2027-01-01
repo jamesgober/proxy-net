@@ -230,3 +230,42 @@ fn test_pipelined_messages_all_come_back() {
     }
     ws.close(CloseCode::NORMAL, "done").expect("close");
 }
+
+#[test]
+fn test_an_upgrade_that_is_not_completed_closes_its_upstream_side() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let up = listener.local_addr().expect("addr");
+    let (ended, ends) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let ended = ended.clone();
+            std::thread::spawn(move || {
+                if let Ok((mut ws, _)) = blocking::accept_with(stream, &AcceptPolicy::new()) {
+                    while ws.read().is_ok() {}
+                }
+                let _ = ended.send(());
+            });
+        }
+    });
+    let (_p, addr) = proxy_to(up);
+    for lines in [
+        "Sec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: short\r\n",
+        "Sec-WebSocket-Version: 7\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    ] {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n{lines}\r\n"
+        )
+        .expect("write");
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).expect("answer");
+        assert_eq!(&head, b"HTTP/1.1 400");
+        ends.recv_timeout(Duration::from_secs(10))
+            .expect("the upstream side closed");
+    }
+}
