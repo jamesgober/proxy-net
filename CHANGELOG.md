@@ -28,6 +28,15 @@
 
 ---
 
+## [0.9.3] - 2027-01-01
+
+### Fixed
+
+- With the `ws` feature: when a WebSocket upgrade is not completed on the
+  client's side, the connection opened to the upstream for it closes at once.
+
+---
+
 ## [0.9.2] - 2027-01-01
 
 ### Fixed

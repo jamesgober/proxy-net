@@ -138,6 +138,13 @@ impl Bridges {
     fn lock_live(&self) -> std::sync::MutexGuard<'_, HashMap<ConnectionId, Arc<Live>>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The client's connection does not become a WebSocket: closes the one
+    /// opened to the upstream for it.
+    pub(crate) fn forget(&self, connection: ConnectionId) {
+        let gone = self.lock_pending().remove(&connection);
+        drop(gone);
+    }
 }
 
 fn dial(addr: &EndpointAddr, guard: bool, deadline: Instant) -> Result<TcpStream, ErrorClass> {
