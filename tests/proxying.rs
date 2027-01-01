@@ -558,3 +558,27 @@ fn test_tier1_proxy_function() {
     let report = running.drain(Duration::from_secs(2));
     let _ = report;
 }
+
+#[test]
+fn test_a_request_pipelined_behind_a_reply_that_fills_the_relay_buffer() {
+    // The reply's last part is then empty, and the request behind it is
+    // answered without the client sending more.
+    const RELAY: usize = 16 * 1024;
+    let server = serve_net::http("127.0.0.1:0", |_req, reply| {
+        let _ = reply.text(200, &"x".repeat(RELAY));
+    })
+    .expect("upstream");
+    let up = server.local_addr().expect("addr");
+    let (_p, addr) = serve(
+        ProxyBuilder::new()
+            .pool("app", Pool::new([up.to_string()]))
+            .limits(Limits::default().relay_buffer(RELAY as u32)),
+    );
+    let started = Instant::now();
+    let answers = send(
+        addr,
+        b"GET /1 HTTP/1.1\r\nHost: a.test\r\n\r\nGET /2 HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(answers.matches("HTTP/1.1 200").count(), 2);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

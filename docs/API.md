@@ -15,7 +15,7 @@
 <br>
 
 > Every public item of `proxy-net`: what it does, its parameters, its errors,
-> and examples. **Version `0.8.0`.** This file is the API
+> and examples. **Version `0.9.0`.** This file is the API
 > contract: items marked *shipped* are in this build; items marked with a
 > later version are the locked shape of what comes next, and their names and
 > signatures change only with a migration note.
@@ -118,6 +118,8 @@ proxy-net receives requests that serve-net has already admitted, picks an upstre
 | 0.6.0 | `wss` upstreams through the bridge, `Inbound` and `Proxy::serve_with`, buffers reused across exchanges (*shipped*) |
 | 0.7.0 | hardening: `Inbound::read_buffer`, the experimental `PoolLimits::adaptive_concurrency`, `EndpointHealth::adaptive_limit` (*shipped*) |
 | 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len`, `HealthCheck::header`; a kept connection closed before answering is retried (*shipped*) |
+| 0.9.0 | serve-net 0.12, tls-net 0.13; late health checks left out (`Observer::health_check_discarded`); `RefusalKind::Protocol`: HTTP/2 is not supported on a server of your own (*shipped*) |
+| 0.10.0 | an upstream behind a Unix socket, with a check of the user it runs as |
 
 ### Features
 
@@ -263,6 +265,7 @@ for pool in running.handle().health().pools {
 | `finished(&Finished)` | an exchange ended (each exactly once) |
 | `health_changed(pool, endpoint, from, to)` | an endpoint's health changed |
 | `health_checked(pool, endpoint, passed, took)` (0.8) | an active check ended, with its result and how long it took |
+| `health_check_discarded(pool, endpoint, late)` (0.9) | that check noticed its timeout only `late` after the deadline, so it does not count |
 | `refused(class)` | a request was refused before forwarding |
 | `desync(endpoint, leftover)` | an upstream left bytes after a complete response |
 | `response_outlier(route, bytes, mean)` | 0.5: a response far larger than the route's usual (see below) |
@@ -294,7 +297,7 @@ let builder = proxy_net::ProxyBuilder::new().observer(Retries::default());
 - `head`: matches the route (404, or `UnknownHost`'s status), refuses a loop (508), runs `check_request` (400 or 405), and asks serve-net to stream the body.
 - `call`: holds the first `Limits::request_buffer` bytes of the body, then forwards; when the body is complete, waits for the response head (with retries), then relays the body in parts of up to `Limits::relay_buffer`, called again only once the client took the last part.
 - A failure before any response byte answers with its status (`Retry-After: 1` with 503); after that, the client connection is closed.
-- The upstream's `Date` is dropped (serve-net writes its own), and a response with more than 64 fields is answered 502 (serve-net 0.8 writes at most 64).
+- The upstream's `Date` is dropped (serve-net writes its own), and a response with more than 64 fields is answered 502 (serve-net writes at most 64).
 - 0.5: a request whose head arrived before a live change is routed again under the new configuration when its body is forwarded, with the route, loop, and request checks run again, so one request is never judged by two configurations.
 - 0.5, feature `ws`: a WebSocket upgrade on a route with `websocket(true)` goes to [the bridge](#the-websocket-bridge); on any other route an upgrade is refused.
 
@@ -319,7 +322,7 @@ impl Inbound {
 ```
 
 - Each open client connection holds one worker. The per-source cap keeps one address from holding every worker; connections above it are closed as they arrive.
-- Behind a load balancer or another proxy every client arrives from a few addresses: raise `max_per_source` to what each of them carries. It can be at most the connection cap (`max_connections`, or the workers less serve-net's headroom: 224 of 256); above it the server refuses to start.
+- Behind a load balancer or another proxy every client arrives from a few addresses: raise `max_per_source` to what each of them carries. Connections past the connection cap (`max_connections`, or three quarters of the workers: 192 of 256) are answered 503; a per-source cap above the workers themselves is refused at start.
 - `read_buffer` (0.7) is what each client connection reads into, 16 KiB by default. 4 KiB brings an active exchange from about 27 KiB of heap to about 15 KiB and halves upload throughput per connection (about 500 MiB/s against 1.1 GB/s); see `docs/PERFORMANCE.md`.
 - `ingress` (0.8): behind a load balancer or another proxy, the trusted front end and how it names the client (`X-Forwarded-For`, another forwarded field, or the PROXY protocol), as serve-net's `Ingress`. The client the forwarding headers write is then the one the front end names, and append mode keeps the trusted hops (D-080). A trusted peer that names no client is refused. `serve_net` is re-exported for these types.
 - A zero setting, or a read buffer that is not a power of two from 1 KiB to 64 KiB, is refused with `ProxyError::Inbound`.
@@ -1254,7 +1257,7 @@ impl HealthTable {
 ```
 
 - **Passive.** A success resets the failure count. `Outlier::consecutive_failures` failures in a row eject an endpoint for `base_ejection` times its number of ejections, up to `max_ejection`, unless that would eject more than `max_ejected` percent of the pool. With the default 50%, a pool of one endpoint never ejects it.
-- **Active.** `rise` successes in a row make an `Unknown` or `Unhealthy` endpoint healthy; `fall` failures make an `Unknown` or `Healthy` one unhealthy. In a pool with an active check, `Unknown` takes no traffic.
+- **Active.** `rise` successes in a row make an `Unknown` or `Unhealthy` endpoint healthy; `fall` failures make an `Unknown` or `Healthy` one unhealthy. In a pool with an active check, `Unknown` takes no traffic. A check that notices its timeout long after the deadline is left out, at most `fall` times in a row (0.9; `docs/OPERATIONS.md`, "Late checks").
 - **Time.** Ejections end when the caller runs `expire` (from 0.4, the health checker does). Every transition is returned, so the caller refreshes the balancer only when something changed.
 
 ```rust
@@ -1462,6 +1465,7 @@ assert_eq!(
 | `Refused(Method)` | 405 | no | no |
 | `Refused(NoRoute / UnknownHost)` | 404 | no | no |
 | `Refused(AmbiguousPath / BodyNotAllowed / InvalidField)` | 400 | no | no |
+| `Refused(Protocol)` (0.9) | 501 | no | no |
 | `ClientGone` | none | no | no |
 
 `Outcome::from(class)` gives `Failure` or `Neutral` for `HealthTable::record`; a response is `Success`. `ForwardError` carries the class, the endpoint of the last attempt, and the attempt number; its `Display` never names an address.

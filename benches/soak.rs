@@ -384,7 +384,7 @@ fn main() {
     let proxy = builder(true).build().expect("build");
     let handle = proxy.handle();
     let running = proxy
-        .serve_with("127.0.0.1:0", Inbound::new().max_per_source(224))
+        .serve_with("127.0.0.1:0", Inbound::new().max_per_source(192))
         .expect("serve");
     let addr = running.local_addr().expect("addr");
 

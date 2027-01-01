@@ -50,6 +50,8 @@ pub enum RefusalKind {
     UnknownHost,
     /// A field value the proxy would forward is not a valid field value.
     InvalidField,
+    /// The request came over a protocol the proxy does not serve (HTTP/2).
+    Protocol,
 }
 
 /// What ended an exchange.
@@ -118,6 +120,7 @@ impl ErrorClass {
             ErrorClass::Loop => 508,
             ErrorClass::Refused(RefusalKind::Method) => 405,
             ErrorClass::Refused(RefusalKind::NoRoute | RefusalKind::UnknownHost) => 404,
+            ErrorClass::Refused(RefusalKind::Protocol) => 501,
             ErrorClass::Refused(_) => 400,
             ErrorClass::ClientGone => return None,
         })
@@ -184,6 +187,7 @@ impl fmt::Display for ErrorClass {
             ErrorClass::Refused(RefusalKind::NoRoute) => "not found",
             ErrorClass::Refused(RefusalKind::UnknownHost) => "unknown host",
             ErrorClass::Refused(RefusalKind::InvalidField) => "a request field is not valid",
+            ErrorClass::Refused(RefusalKind::Protocol) => "HTTP/2 is not supported",
             ErrorClass::Desync => "the upstream sent bytes after its response",
         })
     }
@@ -218,7 +222,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [ErrorClass; 22] = [
+    const ALL: [ErrorClass; 23] = [
         ErrorClass::Connect,
         ErrorClass::Tls,
         ErrorClass::Timeout(TimeoutKind::Connect),
@@ -240,6 +244,7 @@ mod tests {
         ErrorClass::Refused(RefusalKind::BodyNotAllowed),
         ErrorClass::Refused(RefusalKind::Method),
         ErrorClass::Refused(RefusalKind::UnknownHost),
+        ErrorClass::Refused(RefusalKind::Protocol),
         ErrorClass::Desync,
     ];
 
@@ -271,6 +276,10 @@ mod tests {
         assert_eq!(
             ErrorClass::Refused(RefusalKind::InvalidField).status(),
             Some(400)
+        );
+        assert_eq!(
+            ErrorClass::Refused(RefusalKind::Protocol).status(),
+            Some(501)
         );
         assert_eq!(ErrorClass::ClientGone.status(), None);
     }

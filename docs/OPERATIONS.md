@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.8.0`; what changed in 0.8 is marked (0.8). Every default and cost here comes from
+> status means. Version `0.9.0`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.
@@ -125,12 +125,27 @@ limit to `Limits::max_request_body`, and mount the proxy's service.
 | `Inbound` setting | Default | Meaning and cost |
 |---|---|---|
 | `workers` | 256 | blocking workers: the most client connections open at once. Each costs a thread and its stack |
-| `max_per_source` | 16 | connections open at once from one IPv4 address or IPv6 /64; connections above it are closed as they arrive. At most the connection cap, or the server refuses to start (`ProxyError::Serve`) |
-| `max_connections` | serve-net's: the workers less serve-net's headroom (224 of 256) | the most client connections open at once, below what the workers allow |
+| `max_per_source` | 16 | connections open at once from one IPv4 address or IPv6 /64; connections above it are closed as they arrive. Useful up to the connection cap; above the workers themselves the server refuses to start (`ProxyError::Serve`) |
+| `max_connections` | three quarters of the workers (192 of 256; 224 before 0.9) | the most client connections served at once; a client past it gets a 503. Setting it to `n` also sets the threads: `n` and a third more, at least 16 more |
 | `read_buffer` | 16 KiB | what each client connection reads into: a power of two from 1 KiB to 64 KiB. 4 KiB brings an active exchange from 27.3 KiB of heap to 15.3 KiB and takes a 1 MiB upload from about 1.1 GB/s to 500 MiB/s per connection (D-067) |
 
 A zero setting, or a read buffer outside its range, is refused with
 `ProxyError::Inbound`, which names the setting.
+
+### Why 192 of 256
+
+A worker serves one client, and the clients past the cap need workers too, to
+be told 503. At nine workers in ten busy, serve-net closes every connection
+after its reply to free some. With a cap of 224, a full house and a few
+refusals passed that mark: clients already being served were closed and came
+back as new ones. serve-net measured both caps at ten times the load it could
+serve (8 CPUs, a 2 ms service): at 224 the served clients' p99 was 3.8 to
+23.5 ms, and 3% to 4% of connection attempts were reset; at 192 it was 2.4 to
+2.5 ms, against 2.3 ms with no overload, and no served client was closed. A
+proxy meets the same flood, so proxy-net keeps the default.
+
+For more clients, raise `workers` (the cap stays at three quarters) or set
+`max_connections`. The price is a thread and its stack for each.
 
 ### Behind a load balancer
 
@@ -143,13 +158,13 @@ addresses carries, up to the connection cap:
 let proxy = proxy_net::ProxyBuilder::new()
     .pool("app", proxy_net::Pool::new(["10.0.0.1:80"]))
     .build()?;
-let running = proxy.serve_with("0.0.0.0:8080", proxy_net::Inbound::new().max_per_source(224))?;
+let running = proxy.serve_with("0.0.0.0:8080", proxy_net::Inbound::new().max_per_source(192))?;
 # let _ = running;
 # Ok::<(), proxy_net::ProxyError>(())
 ```
 
 The benchmarks in [`PERFORMANCE.md`](./PERFORMANCE.md) raise it to 224 of
-256, as the other proxies measured there have no such cap.
+256, the connection cap before 0.9, as the other proxies measured there have no such cap.
 
 ### What `serve` and `serve_with` do not set
 
@@ -161,7 +176,7 @@ use proxy_net::serve_net::{Ingress, ProxySource, ProxyVersions, TrustedProxies};
 // A load balancer on 10.0.0.0/24 that sends X-Forwarded-For:
 let lb = TrustedProxies::new(&["10.0.0.0/24"])?;
 let inbound = Inbound::new()
-    .max_per_source(224)
+    .max_per_source(192)
     .ingress(Ingress::Proxy(ProxySource::forwarded_for(lb)));
 // Or one that sends the PROXY protocol, version 2:
 // .ingress(Ingress::Proxy(ProxySource::proxy_protocol(ProxyVersions::V2, lb)))
@@ -330,6 +345,13 @@ What an operator sees:
   its panic threshold and every endpoint of its lowest tier takes traffic until
   the checks pass. Set `panic_below(0)` to keep unchecked endpoints out; the
   pool then answers 503 until `rise` checks pass.
+- **Late checks.** A check that notices its timeout long after the deadline
+  (more than half its `timeout`, from 50 ms to 1 s) says that this host was
+  too busy to run it, not that the endpoint failed, so it does not count
+  (0.9). At most `fall` of them in a row are left out; after that they count
+  again, so an endpoint that is down is found even while every check is late.
+  An answer, or a refused connection, counts however late it is read.
+  `Observer::health_check_discarded` reports each one.
 - **One thread.** The health checker runs every active check in turn on one
   thread, so a check that waits its whole `timeout` delays the others. After a
   live change, the next checks are spread over one interval again.
@@ -402,6 +424,14 @@ itself, and `Running` hands out no drain handle, so to stop on `SIGTERM`, have
 the thread that holds the `Running` call `drain` when your signal handling
 says so. A serve-net server of your own (with `Proxy::service()` mounted) has
 `DrainHandle` for draining from another thread.
+
+**Open WebSockets hold a stop until its deadline.** From 0.9 a client's
+WebSocket gets a close frame and until the end of `within` to answer it
+(250 ms before). Most clients answer at once. One that does not, such as a
+laptop that went to sleep, keeps the whole stop waiting until `within` is
+over. If you restart often and carry WebSockets, choose `within` as the
+longest stop you accept, a few seconds for example, and remember that it also
+bounds the ordinary requests still in flight.
 
 Restarts without a dropped connection need the listening socket kept open
 across the restart: serve-net's `ListenerSpec::inherited` (systemd socket
@@ -633,6 +663,7 @@ or hand off to a channel.
 | `finished(&Finished)` | an exchange ended (each exactly once): route, pool, endpoint, status, failure class, attempts, bytes up and down, time taken |
 | `health_changed(pool, endpoint, from, to)` | an endpoint's health changed |
 | `health_checked(pool, endpoint, passed, took)` (0.8) | an active check ended, with its result and how long it took |
+| `health_check_discarded(pool, endpoint, late)` (0.9) | that check noticed its timeout only `late` after the deadline, so it does not count |
 | `refused(class)` | a request was refused before forwarding |
 | `desync(endpoint, leftover)` | an upstream left bytes after a complete response |
 | `response_outlier(route, bytes, mean)` | a response far larger than the route's usual |
@@ -708,6 +739,7 @@ answering.
 | 404 | `Refused(NoRoute / UnknownHost)` | no route serves the host (421 with `UnknownHost::Misdirected`), or a route serves the host but not the path or method |
 | 405 | `Refused(Method)` | `CONNECT` (never forwarded), `TRACE` on a route that does not list it, or, on a WebSocket route, an upgrade that is not a WebSocket `GET` |
 | 413 | `Limit(RequestBody)` | the body is over `max_request_body` |
+| 501 | `Refused(Protocol)` | the request came over HTTP/2, which is not supported (0.9); only on a serve-net server of your own that offers it |
 | 502 | `Connect`, `Tls` | the upstream could not be reached, or its certificate did not verify |
 | 502 | `UpstreamReset`, `UpstreamProtocol` | the upstream closed early or answered with something that did not parse strictly, ambiguous framing included |
 | 502 | `UpstreamStatus` | the upstream answered a status in `Retry::on_status` and the retries ran out |

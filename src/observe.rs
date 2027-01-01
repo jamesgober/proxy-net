@@ -64,6 +64,16 @@ pub trait Observer: Send + Sync + 'static {
         let _ = (pool, endpoint, passed, took);
     }
 
+    /// An active check of `endpoint` timed out but noticed only `late` after
+    /// its deadline, so it does not count against the endpoint (0.9). Called
+    /// after `health_checked` for the same check. It means this host is too
+    /// busy to run its checks, or a name lookup or a custom connector ran
+    /// past the deadline. At most the check's `fall` of them in a row are
+    /// left out; the next ones count as failures.
+    fn health_check_discarded(&self, pool: &str, endpoint: &EndpointAddr, late: Duration) {
+        let _ = (pool, endpoint, late);
+    }
+
     /// An endpoint's health changed.
     fn health_changed(
         &self,
