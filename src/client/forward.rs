@@ -4,7 +4,7 @@
 use std::boxed::Box;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use http_net::{BodyFraming, ClientConn, ClientEvent, HttpError, Request};
@@ -167,7 +167,10 @@ pub struct Forward {
     deadline: Instant,
     out: Vec<u8>,
     started: Instant,
-    sent_at: Instant,
+    /// When this attempt's request had gone out whole.
+    sent_at: Option<Instant>,
+    /// This attempt's time from there to the response head.
+    answered_in: Option<Duration>,
     head: Option<ResponseStart>,
     retry_held: bool,
     bytes_up: u64,
@@ -175,8 +178,8 @@ pub struct Forward {
     status: Option<u16>,
     failure: Option<ErrorClass>,
     over: bool,
-    /// The endpoint whose adaptive limit admitted this attempt, and when.
-    admitted: Option<(EndpointId, Instant)>,
+    /// The endpoint whose adaptive limit admitted this attempt.
+    admitted: Option<EndpointId>,
 }
 
 impl std::fmt::Debug for Forward {
@@ -213,7 +216,8 @@ impl Forward {
             deadline: now,
             out: spare::bytes(),
             started: now,
-            sent_at: now,
+            sent_at: None,
+            answered_in: None,
             head: None,
             retry_held: false,
             bytes_up: 0,
@@ -231,8 +235,17 @@ impl Forward {
             self.failure = Some(f.class);
             self.status = f.status;
             self.drop_conn();
+            self.unbalance();
         }
         f
+    }
+
+    /// Ends the exchange because the caller cannot pass the response on: the
+    /// client gets the returned failure instead. The response head must not
+    /// have been sent.
+    #[cfg(feature = "serve")]
+    pub(crate) fn refuse_response(&mut self, class: ErrorClass) -> Failure {
+        self.fail(Failure::new(class))
     }
 
     /// Takes the next piece of the request body (`last` on the final one).
@@ -301,7 +314,7 @@ impl Forward {
                 self.deadline = self.rt.instant(deadline);
                 if last {
                     self.body_complete = true;
-                    self.sent_at = Instant::now();
+                    self.sent_at = Some(Instant::now());
                 }
                 Ok(())
             }
@@ -411,7 +424,7 @@ impl Forward {
                     self.deadline = rt.instant(deadline);
                     match self.send_head() {
                         Ok(true) => {
-                            self.sent_at = Instant::now();
+                            self.sent_at = Some(Instant::now());
                             self.event(Event::Sent)
                         }
                         Ok(false) => return Ok(()),
@@ -432,16 +445,17 @@ impl Forward {
                     self.deadline = rt.instant(deadline);
                     match self.read_head() {
                         Ok(status) => {
+                            let took = self.sent_at.map_or(Duration::ZERO, |at| at.elapsed());
+                            self.answered_in = Some(took);
                             self.record_success();
+                            if let (Some(id), Some(p)) = (self.endpoint, rt.pools.get(self.pool)) {
+                                p.balancer.answered(id, status);
+                            }
                             if let (Some(id), Some(cfg)) =
                                 (self.endpoint, rt.config.pool_at(self.pool))
                             {
                                 if let Some(e) = cfg.endpoints().get(id.index()) {
-                                    rt.observer.response_head(
-                                        e.addr(),
-                                        status,
-                                        self.sent_at.elapsed(),
-                                    );
+                                    rt.observer.response_head(e.addr(), status, took);
                                 }
                             }
                             self.event(Event::ResponseHead(status))
@@ -517,13 +531,18 @@ impl Forward {
                 if !limit.try_acquire() {
                     return Err(ErrorClass::Breaker);
                 }
-                self.admitted = Some((id, Instant::now()));
+                self.admitted = Some(id);
             }
             p.balancer.started(id);
             self.balanced = Some(id);
         }
         let begun = Instant::now();
-        match conns.take(cfg.limits(), self.idempotent, self.deadline)? {
+        match conns.take(
+            cfg.limits(),
+            self.idempotent,
+            self.deadline,
+            rt.pools[self.pool].transport,
+        )? {
             Taken::Pooled(conn) => {
                 rt.observer
                     .connected(endpoint.addr(), begun.elapsed(), true);
@@ -553,6 +572,7 @@ impl Forward {
                         http: ClientConn::with_limits(limits),
                         exchanges: 0,
                         reused: false,
+                        transport: rt.pools[self.pool].transport,
                     });
                     Ok(())
                 }
@@ -844,6 +864,10 @@ impl Forward {
     }
 
     fn record_failure(&mut self, class: ErrorClass) {
+        // No answer in time: the endpoint took at least this long.
+        if matches!(class, ErrorClass::Timeout(_)) && self.answered_in.is_none() {
+            self.answered_in = self.sent_at.map(|at| at.elapsed());
+        }
         if let (Some(id), Some(p)) = (self.endpoint, self.rt.pools.get(self.pool)) {
             if let Some(t) = p.health.record(id, Outcome::from(class), self.rt.tick()) {
                 self.rt.changed(self.pool, t);
@@ -852,9 +876,16 @@ impl Forward {
         self.unbalance();
     }
 
-    /// Ends the balancer's count for the current attempt.
+    /// Ends the current attempt's counts. What the balancer and the adaptive
+    /// limit learn is the endpoint's time to the response head, not how fast
+    /// the client sent or read.
     fn unbalance(&mut self) {
-        if let Some((id, at)) = self.admitted.take() {
+        self.sent_at = None;
+        let latency = self
+            .answered_in
+            .take()
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1));
+        if let Some(id) = self.admitted.take() {
             if let Some(limit) = self
                 .rt
                 .pools
@@ -862,13 +893,11 @@ impl Forward {
                 .and_then(|p| p.adaptive.as_ref())
                 .and_then(|a| a.get(id.index()))
             {
-                limit.release(u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                limit.release(latency);
             }
         }
         if let (Some(id), Some(p)) = (self.balanced.take(), self.rt.pools.get(self.pool)) {
-            let latency = self.sent_at.saturating_duration_since(self.started);
-            p.balancer
-                .finished(id, u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX));
+            p.balancer.finished(id, latency.unwrap_or(0));
         }
     }
 
@@ -927,5 +956,92 @@ impl Drop for Forward {
         if let Some(head) = self.head.take() {
             spare::give_list(head.fields);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{Connector, UpstreamIo};
+    use crate::core::TimeoutKind;
+    use crate::{Pool, PoolLimits, ProxyBuilder};
+
+    /// A server in memory that answers after a while.
+    struct Server(Duration);
+
+    struct Io(Duration, bool);
+
+    impl Connector for Server {
+        fn connect(
+            &self,
+            _: &crate::EndpointAddr,
+            _: &[u8],
+            _: Instant,
+        ) -> Result<Box<dyn UpstreamIo>, ErrorClass> {
+            Ok(Box::new(Io(self.0, false)))
+        }
+    }
+
+    impl UpstreamIo for Io {
+        fn send(&mut self, _: &[u8], _: Instant) -> Result<(), ErrorClass> {
+            self.1 = true;
+            Ok(())
+        }
+
+        fn recv(
+            &mut self,
+            buf: &mut [u8],
+            _: Instant,
+            kind: TimeoutKind,
+        ) -> Result<usize, ErrorClass> {
+            if !core::mem::take(&mut self.1) {
+                return Err(ErrorClass::Timeout(kind));
+            }
+            std::thread::sleep(self.0);
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            buf[..reply.len()].copy_from_slice(reply);
+            Ok(reply.len())
+        }
+
+        fn is_reusable(&mut self) -> bool {
+            true
+        }
+
+        fn close(&mut self) {}
+    }
+
+    /// What the adaptive limit learns from one request to a server that
+    /// takes `server` to answer, by a client that reads after `client`.
+    fn learned(server: Duration, client: Duration) -> Duration {
+        let limits = PoolLimits::default().adaptive_concurrency(true);
+        let proxy = ProxyBuilder::new()
+            .pool("app", Pool::new(["192.0.2.1:80"]).limits(limits))
+            .connector(Server(server))
+            .build()
+            .expect("build");
+        let parts = RequestParts {
+            method: "GET".into(),
+            target: "/".into(),
+            host: b"a.test".as_slice().into(),
+            ..RequestParts::default()
+        };
+        let mut f = proxy.forward(0, parts).expect("route");
+        f.push_body(b"", true).expect("request");
+        let _ = f.response().expect("response");
+        std::thread::sleep(client);
+        let mut body = Vec::new();
+        while !f.read_body(&mut body, 1024).expect("body") {}
+        drop(f);
+        let rt = proxy.shared.runtime();
+        let limit = rt.pools[0].adaptive.as_ref().expect("adaptive");
+        Duration::from_nanos(limit[0].average())
+    }
+
+    #[test]
+    fn test_the_adaptive_limit_learns_the_endpoints_time_only() {
+        let slow_server = learned(Duration::from_millis(100), Duration::ZERO);
+        assert!(slow_server >= Duration::from_millis(99), "{slow_server:?}");
+        let slow_client = learned(Duration::ZERO, Duration::from_secs(1));
+        assert!(slow_client < Duration::from_millis(500), "{slow_client:?}");
     }
 }

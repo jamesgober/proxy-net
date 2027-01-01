@@ -13,6 +13,45 @@
 
 ---
 
+## [0.9.1] - 2027-01-01
+
+### Added
+
+- `EndpointHealth::failing`, `Balancer::answered`, and `Balancer::is_failing`:
+  whether an endpoint answers far more server errors than the best one of its
+  pool.
+
+### Changed
+
+- Least connections and power of two choices give an endpoint at most the
+  share of its weight while its share of 500 to 599 answers is at least 25
+  points above the best endpoint's. An endpoint that fails at once looks idle,
+  and they sent it most of the traffic.
+- `DnsDiscovery` gives its endpoints in the order of their addresses. A
+  resolver that rotates its answers no longer changes the pool at every
+  refresh. With `Balance::First`, the lowest address is the first.
+- The consistent hash table no longer depends on the order the endpoints are
+  listed in. Where that order was not by address, up to about 0.2% of the keys
+  move once with this version.
+
+### Fixed
+
+- The latency estimate, which decides ties in power of two choices, measured
+  the time until the request was sent. It is the time to the response head.
+- The adaptive concurrency limit measured until the client had read the whole
+  response, so slow clients lowered it. It measures the time to the response
+  head.
+- A live change keeps the active requests, the latency, the adaptive limit,
+  and the retry budget of endpoints that stay. They started again at zero.
+- A live change of `max_connections` applies to endpoints that stay. Their
+  pooled connections are kept while the pool's TLS and PROXY protocol settings
+  stay the same.
+- Every exchange gives its counts back when it ends, however it ends.
+- A response with more than 64 fields is reported to `Observer::finished` as
+  what the client got: 502 and `Limit(ResponseHead)`.
+
+---
+
 ## [0.9.0] - 2027-01-01
 
 ### Added

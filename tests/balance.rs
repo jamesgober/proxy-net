@@ -200,6 +200,26 @@ fn test_consistent_hashing_agrees_across_nodes_and_moves_little() {
 }
 
 #[test]
+fn test_two_nodes_agree_whatever_order_they_list_the_endpoints_in() {
+    let hashed = |list: Vec<String>| {
+        pool(Pool::new(list).balance(Balance::consistent_hash(HashKey::Path).bounded_load(0)))
+    };
+    let mut list = addrs(50);
+    let (pa, a) = (hashed(list.clone()), ready(&hashed(list.clone())).0);
+    list.reverse();
+    let (pb, b) = (hashed(list.clone()), ready(&hashed(list)).0);
+    let differ = (0..100_000)
+        .map(|i| Balancer::key(format!("/item/{i}").as_bytes()))
+        .filter(|k| {
+            let x = a.pick(Some(*k), &[]).expect("a");
+            let y = b.pick(Some(*k), &[]).expect("b");
+            pa.endpoints()[x.index()].addr() != pb.endpoints()[y.index()].addr()
+        })
+        .count();
+    assert_eq!(differ, 0);
+}
+
+#[test]
 fn test_bounded_load_moves_keys_off_hot_endpoints() {
     // FR-14, E-155.
     let p = pool(Pool::new(addrs(4)).balance(Balance::consistent_hash(HashKey::ClientAddress)));

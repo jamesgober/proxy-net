@@ -18,6 +18,8 @@ pub(crate) struct UpstreamConn {
     pub http: ClientConn,
     pub exchanges: u32,
     pub reused: bool,
+    /// The connection settings it was made with (`PoolRuntime::transport`).
+    pub transport: u32,
 }
 
 struct Idle {
@@ -30,13 +32,13 @@ struct Slots {
     idle: Vec<Idle>,
     open: u32,
     pending: u32,
+    max_open: u32,
 }
 
 /// The connections of one endpoint.
 pub(crate) struct EndpointConns {
     slots: Mutex<Slots>,
     freed: Condvar,
-    max_open: u32,
 }
 
 /// What `take` found.
@@ -54,10 +56,21 @@ pub(crate) enum Taken {
 impl EndpointConns {
     pub(crate) fn new(max_open: u32) -> EndpointConns {
         EndpointConns {
-            slots: Mutex::new(Slots::default()),
+            slots: Mutex::new(Slots {
+                max_open,
+                ..Slots::default()
+            }),
             freed: Condvar::new(),
-            max_open,
         }
+    }
+
+    /// The most connections from now on (a live change of the endpoint's cap).
+    /// Connections above a lower cap close as their requests end.
+    pub(crate) fn set_max(&self, max_open: u32) {
+        let mut slots = self.lock();
+        slots.max_open = max_open;
+        drop(slots);
+        self.freed.notify_all();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Slots> {
@@ -68,7 +81,8 @@ impl EndpointConns {
     /// reused only when it has been idle less than `idle_timeout` (and less
     /// than `fresh_for` for a non-idempotent request), has carried fewer
     /// than the most exchanges per connection, and its probe says it is open
-    /// with nothing waiting. When every place is taken, waits up to
+    /// with nothing waiting. One made with other connection settings than
+    /// `transport` is closed. When every place is taken, waits up to
     /// `pending_timeout` for one (at most `max_pending` waiters).
     ///
     /// The lock covers only the list and the counts: the probe and any close
@@ -79,6 +93,7 @@ impl EndpointConns {
         limits: &PoolLimits,
         idempotent: bool,
         deadline: Instant,
+        transport: u32,
     ) -> Result<Taken, ErrorClass> {
         let wait_until = (Instant::now() + limits.pending_timeout_value()).min(deadline);
         let mut slots = self.lock();
@@ -90,7 +105,8 @@ impl EndpointConns {
                 drop(slots);
                 let age = now.saturating_duration_since(idle.since);
                 let fresh = idempotent || age < limits.fresh_for_value();
-                let usable = age < limits.idle_timeout_value()
+                let usable = idle.conn.transport == transport
+                    && age < limits.idle_timeout_value()
                     && idle.conn.exchanges < limits.max_exchanges_per_connection_value()
                     && fresh;
                 let mut conn = idle.conn;
@@ -103,7 +119,7 @@ impl EndpointConns {
                 slots.open = slots.open.saturating_sub(1);
                 continue;
             }
-            if slots.open < self.max_open {
+            if slots.open < slots.max_open {
                 slots.open += 1;
                 return Ok(Taken::Dial);
             }
@@ -144,7 +160,7 @@ impl EndpointConns {
         if reuse {
             let _ = conn.http.shrink_idle();
             let mut slots = self.lock();
-            if (slots.idle.len() as u64) < u64::from(max_idle) {
+            if (slots.idle.len() as u64) < u64::from(max_idle) && slots.open <= slots.max_open {
                 slots.idle.push(Idle {
                     conn,
                     since: Instant::now(),

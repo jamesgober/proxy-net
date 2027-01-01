@@ -50,8 +50,8 @@ pub(crate) struct GradientLimit {
     windows: AtomicU32,
     /// The limit before a probe (0 when not probing).
     saved: AtomicU32,
-    min: u32,
-    max: u32,
+    min: AtomicU32,
+    max: AtomicU32,
 }
 
 impl GradientLimit {
@@ -69,9 +69,20 @@ impl GradientLimit {
             period_min: AtomicU64::new(u64::MAX),
             windows: AtomicU32::new(0),
             saved: AtomicU32::new(0),
-            min,
-            max,
+            min: AtomicU32::new(min),
+            max: AtomicU32::new(max),
         }
+    }
+
+    /// Keeps the limit within `min..=max` from now on: a live change may give
+    /// an endpoint another cap, and the limit goes on with what it learned.
+    #[cfg(feature = "client")]
+    pub(crate) fn set_bounds(&self, min: u32, max: u32) {
+        let min = min.max(1);
+        let max = max.max(min);
+        self.min.store(min, Ordering::Relaxed);
+        self.max.store(max, Ordering::Relaxed);
+        let _ = update_u32(&self.limit, |l| Some(l.clamp(min, max)));
     }
 
     /// The current limit.
@@ -85,12 +96,17 @@ impl GradientLimit {
         update_u32(&self.inflight, |n| (n < limit).then(|| n + 1)).is_ok()
     }
 
-    /// An admitted exchange finished after `latency_ns`.
-    pub(crate) fn release(&self, latency_ns: u64) {
+    /// An admitted exchange finished. `latency_ns` is the endpoint's time to
+    /// the response head, without what the client added to it; `None` when
+    /// the exchange says nothing about that.
+    pub(crate) fn release(&self, latency_ns: Option<u64>) {
         let inflight = self
             .inflight
             .fetch_sub(1, Ordering::AcqRel)
             .saturating_sub(1);
+        let Some(latency_ns) = latency_ns else {
+            return;
+        };
         if self
             .updating
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -100,6 +116,12 @@ impl GradientLimit {
         }
         self.sample(latency_ns.max(1), inflight);
         self.updating.store(false, Ordering::Release);
+    }
+
+    /// The recent average of the latencies given to `release`.
+    #[cfg(test)]
+    pub(crate) fn average(&self) -> u64 {
+        self.short.load(Ordering::Relaxed)
     }
 
     fn sample(&self, rtt: u64, inflight: u32) {
@@ -149,7 +171,10 @@ impl GradientLimit {
             self.saved
                 .store(u32::try_from(limit).unwrap_or(u32::MAX), Ordering::Relaxed);
             let half = u32::try_from(limit / 2).unwrap_or(u32::MAX);
-            self.limit.store(half.max(self.min), Ordering::Relaxed);
+            self.limit.store(
+                half.max(self.min.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
             return;
         }
         let mut limit = limit;
@@ -182,9 +207,9 @@ impl GradientLimit {
         } else {
             smoothed
         };
-        let bounded = u32::try_from(smoothed)
-            .unwrap_or(u32::MAX)
-            .clamp(self.min, self.max);
+        let min = self.min.load(Ordering::Relaxed);
+        let max = self.max.load(Ordering::Relaxed).max(min);
+        let bounded = u32::try_from(smoothed).unwrap_or(u32::MAX).clamp(min, max);
         self.limit.store(bounded, Ordering::Relaxed);
     }
 }
@@ -205,7 +230,7 @@ mod tests {
         assert!(g.try_acquire());
         assert!(g.try_acquire());
         assert!(!g.try_acquire());
-        g.release(1_000);
+        g.release(Some(1_000));
         assert!(g.try_acquire());
     }
 
@@ -215,16 +240,37 @@ mod tests {
         for _ in 0..200 {
             assert!(g.try_acquire());
             let _ = g.inflight.fetch_add(99, Ordering::Relaxed);
-            g.release(1_000_000);
+            g.release(Some(1_000_000));
             let _ = g.inflight.fetch_sub(99, Ordering::Relaxed);
         }
         let steady = g.limit();
         for _ in 0..200 {
             assert!(g.try_acquire());
-            g.release(10_000_000);
+            g.release(Some(10_000_000));
         }
         assert!(g.limit() < steady, "{} !< {steady}", g.limit());
         assert!(g.limit() >= 4);
+    }
+
+    #[test]
+    fn test_an_exchange_without_a_latency_only_gives_its_place_back() {
+        let g = GradientLimit::new(1, 1, 10);
+        assert!(g.try_acquire());
+        g.release(None);
+        assert_eq!(g.average(), 0);
+        assert!(g.try_acquire());
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_new_bounds_keep_what_was_learned() {
+        let g = GradientLimit::new(32, 4, 256);
+        assert!(g.try_acquire());
+        g.release(Some(1_000));
+        g.set_bounds(4, 16);
+        assert_eq!((g.limit(), g.average()), (16, 1_000));
+        g.set_bounds(4, 64);
+        assert_eq!(g.limit(), 16);
     }
 
     /// How the proxy admits requests in the simulation.
@@ -290,7 +336,7 @@ mod tests {
             if finished {
                 let latency = t - sent_at[c];
                 match admit {
-                    Admit::Gradient => gradient.release(latency),
+                    Admit::Gradient => gradient.release(Some(latency)),
                     Admit::Fixed(_) => inflight -= 1,
                 }
                 if t >= from {
