@@ -187,7 +187,9 @@ fn in_process(seconds: u64) {
 /// raised to the connection cap, set to what it was
 /// for the published figures (other proxies have none by default).
 fn inbound() -> proxy_net::Inbound {
-    proxy_net::Inbound::new().max_per_source(224).max_connections(224)
+    proxy_net::Inbound::new()
+        .max_per_source(224)
+        .max_connections(224)
 }
 
 const REQUEST: &[u8] = b"GET /bench HTTP/1.1\r\nHost: bench.test\r\n\r\n";
