@@ -90,6 +90,9 @@
 ## v0.9.2 - Live Changes (2027-01-01)
 - [x] Live changes made at the same moment all hold (D-097).
 
+## v0.9.3 - Upgrades (2027-01-01)
+- [x] An upgrade that is not completed closes its upstream side at once (D-099).
+
 ## v0.10.0 - Unix-Socket Upstream and Rolling Restarts
 Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection` (a connect with a timeout, a probe, the socket handed out), and the current libraries did not need to wait with it.
 - [ ] A Unix-socket upstream (D-088): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamRefused` and an observer event, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.

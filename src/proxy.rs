@@ -263,7 +263,8 @@ impl ProxyHandle {
     /// both (same pool name and address) keeps its health, its counts and
     /// estimates, and its pooled connections; one that is gone takes nothing new.
     ///
-    /// ```no_run
+    #[cfg_attr(feature = "serve", doc = "```no_run")]
+    #[cfg_attr(not(feature = "serve"), doc = "```ignore")]
     /// let running = proxy_net::proxy("127.0.0.1:8080", ["127.0.0.1:3000"])?;
     /// running.handle().reload(
     ///     proxy_net::ProxyBuilder::new().pool("default", proxy_net::Pool::new(["127.0.0.1:3001"])),
@@ -326,7 +327,8 @@ impl ProxyHandle {
     /// Each proxy knows only its own: with two in front of a server, wait on
     /// both. An endpoint listed in two pools is counted in each of them.
     ///
-    /// ```no_run
+    #[cfg_attr(feature = "serve", doc = "```no_run")]
+    #[cfg_attr(not(feature = "serve"), doc = "```ignore")]
     /// # fn replace() {}
     /// use std::time::Duration;
     /// use proxy_net::{Drained, Endpoint};

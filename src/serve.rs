@@ -746,8 +746,8 @@ impl HttpService for ProxyService {
     }
 
     fn done(&self, env: &Envelope, finished: &serve_net::Finished) {
-        // An upgrade that got no 101 (refused on the way, or the client left)
-        // is never opened, so nothing else ends its upstream side.
+        // An upgrade that got no 101 is never opened, so its upstream side
+        // ends here.
         #[cfg(feature = "ws")]
         if finished.end != serve_net::RequestEnd::Upgraded {
             self.bridges.forget(env.connection());

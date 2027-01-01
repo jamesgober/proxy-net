@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.9.2`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
+> status means. Version `0.9.3`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.

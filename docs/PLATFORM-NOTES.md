@@ -16,7 +16,7 @@
 
 > What differs between operating systems when running proxy-net, what the
 > transport and the inbound engine underneath imply for a proxy, and what each
-> build needs. Version `0.9.2`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). The transport's own notes are net-io's
+> build needs. Version `0.9.3`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). The transport's own notes are net-io's
 > `docs/PLATFORM-NOTES.md`, and the inbound engine's are serve-net's
 > `docs/PLATFORM-NOTES.md` and `docs/DEPLOYMENT.md`; this file says what in
 > them matters for a proxy. How to run one is in

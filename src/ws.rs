@@ -144,8 +144,8 @@ impl Bridges {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The client's connection will not become a WebSocket after all: closes
-    /// the one opened to the upstream for it.
+    /// The client's connection does not become a WebSocket: closes the one
+    /// opened to the upstream for it.
     pub(crate) fn forget(&self, connection: ConnectionId) {
         let gone = self.lock_pending().remove(&connection);
         drop(gone);

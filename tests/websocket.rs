@@ -230,3 +230,31 @@ fn test_pipelined_messages_all_come_back() {
     }
     ws.close(CloseCode::NORMAL, "done").expect("close");
 }
+
+#[test]
+fn test_an_upgrade_that_cannot_be_accepted_never_reaches_the_upstream() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let up = listener.local_addr().expect("addr");
+    let (_p, addr) = proxy_to(up);
+    for lines in [
+        "Sec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: short\r\n",
+        "Sec-WebSocket-Version: 7\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    ] {
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n{lines}\r\n"
+        )
+        .expect("write");
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).expect("answer");
+        assert_eq!(&head, b"HTTP/1.1 400");
+    }
+    // A connection made for one of them would be waiting here by now.
+    listener.set_nonblocking(true).expect("nonblocking");
+    let waiting = listener.accept().map(|_| ()).map_err(|e| e.kind());
+    assert_eq!(waiting, Err(std::io::ErrorKind::WouldBlock));
+}
