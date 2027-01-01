@@ -241,7 +241,7 @@ assert_eq!(err.to_string(), "pool \"db\" endpoint 0: the port is missing (write 
 - **Hardening** - an attack test for every threat, chains and failover across several proxies, the upstream bytes checked against a second parser, 24-hour fuzzing and soaks, and the memory an exchange holds.
 
 **What's planned**:
-- `0.10.0`: an upstream behind a Unix socket, with a check of the user it runs as.
+- `0.10.0`: an upstream behind a Unix socket, with a check of the user it runs as, and the calls a rolling restart needs.
 - `0.11.0`: the API frozen, a 72-hour soak, and an outside review.
 
 **Performance targets** for 1.0.0, measured in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md):

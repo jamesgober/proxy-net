@@ -166,3 +166,16 @@ jobs:
         run: cargo audit
       - name: Deny
         run: cargo deny check
+
+  package:
+    # The crate as crates.io gets it: packaged, unpacked, and built alone.
+    name: Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: The commit packaged
+        run: git log -1 --format='%H %s'
+      - name: Package and build
+        run: cargo package

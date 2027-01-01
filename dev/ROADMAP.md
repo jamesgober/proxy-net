@@ -81,9 +81,10 @@
 - [x] Current versions of our network libraries: serve-net 0.12.9, net-io 0.8.14, tls-net 0.13.1, ws-net 0.10.1 (D-089).
 - [x] (Decided in D-090: left out, at most `fall` times in a row.) A check that returns long after its own deadline is evidence that the proxy's host starved the checker, not that the endpoint failed (seen on Windows CI: checks of 3.2 s and 5.2 s against a 250 ms timeout while the origins answered at once; `docs/PLATFORM-NOTES.md`). Decide whether such a check counts as no result instead of a failure, with a test that starves the checker; passive health still sees an endpoint that really fails.
 
-## v0.10.0 - Unix-Socket Upstream
+## v0.10.0 - Unix-Socket Upstream and Rolling Restarts
 Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection` (a connect with a timeout, a probe, the socket handed out), and the current libraries did not need to wait with it.
 - [ ] A Unix-socket upstream (D-088): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamRefused` and an observer event, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.
+- [ ] The calls a rolling restart needs (D-093): `wait_drained(pool, endpoint, within)`, which says empty, how much is left when the time runs out, or that it cannot know; `restore_endpoint(pool, endpoint)`, which ends a drain and lets the health checks readmit the server; `ready()`, whether this proxy is fit to serve. They stand on one count per server that survives reloads and includes bridged WebSockets.
 
 ## v0.11.0 - Beta
 Moved from 0.9 (D-092): the API freezes after its last planned addition, and the soak and the review run on the frozen code.
@@ -91,3 +92,7 @@ Moved from 0.9 (D-092): the API freezes after its last planned addition, and the
 
 ## v1.0.0 - Stable
 - [ ] The full audit and `docs/STABILITY-1.0.md`; a deployment in front of other servers used the API end to end (a gateway using proxy-net for its proxy and load-balancer roles, moved from 0.8 by D-084). A gateway needs this role once it runs several nodes; a single-node host needs the Unix-socket upstream first (D-088).
+
+## After the freeze
+- [ ] Plain TCP balancing as an optional feature (D-093): the same pools, balancing, and health checks, with connections counted instead of requests. It starts once net-io opens outgoing connections on its event loop (G-11), or with the limit stated: two threads per connection.
+- [ ] Before hundreds of servers: active checks run one after another on one thread, so servers that hang, each for its full timeout, delay every other check.

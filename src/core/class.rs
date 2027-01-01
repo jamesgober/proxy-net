@@ -222,7 +222,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [ErrorClass; 22] = [
+    const ALL: [ErrorClass; 23] = [
         ErrorClass::Connect,
         ErrorClass::Tls,
         ErrorClass::Timeout(TimeoutKind::Connect),
