@@ -730,7 +730,15 @@ impl HttpService for ProxyService {
         })
     }
 
-    fn done(&self, env: &Envelope, _finished: &serve_net::Finished) {
+    fn done(&self, env: &Envelope, finished: &serve_net::Finished) {
+        // An upgrade that got no 101 is never opened, so its upstream side
+        // ends here.
+        #[cfg(feature = "ws")]
+        if finished.end != serve_net::RequestEnd::Upgraded {
+            self.bridges.forget(env.connection());
+        }
+        #[cfg(not(feature = "ws"))]
+        let _ = finished;
         CURRENT.with(|cell| forget(&mut cell.borrow_mut(), env));
     }
 
