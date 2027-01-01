@@ -282,21 +282,21 @@ impl ProxyHandle {
     /// `UnknownPool` when there is no such pool, or the new configuration's
     /// `ConfigError`.
     pub fn set_endpoints(&self, pool: &str, endpoints: &[Endpoint]) -> Result<(), ConfigError> {
-        let builder = self.shared.builder();
-        if !builder.has_pool(pool) {
-            return Err(ConfigError::new(
-                crate::ConfigItem::Pool(pool.into()),
-                crate::ConfigReason::UnknownPool,
-            ));
-        }
-        let builder = builder.map_pools(|name, p| {
-            if name == pool {
-                p.with_endpoints(endpoints)
-            } else {
-                p
+        self.shared.change(|current| {
+            if !current.has_pool(pool) {
+                return Err(ConfigError::new(
+                    crate::ConfigItem::Pool(pool.into()),
+                    crate::ConfigReason::UnknownPool,
+                ));
             }
-        });
-        self.shared.swap(builder)
+            Ok(Some(current.map_pools(|name, p| {
+                if name == pool {
+                    p.with_endpoints(endpoints)
+                } else {
+                    p
+                }
+            })))
+        })
     }
 
     /// Drains one endpoint: it takes no new exchanges, finishes the ones in
