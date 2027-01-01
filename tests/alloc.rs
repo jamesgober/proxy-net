@@ -134,7 +134,7 @@ fn exchange(s: &mut TcpStream, count: usize) {
 /// 7 build http-net's `Request` (it cannot be reused, gap G-17), and 3 are
 /// the method, target, and `Host` copies in `RequestParts`. serve-net and
 /// http-net's response parsing make none.
-const MAX_PER_REQUEST: u64 = 12;
+const MAX_PER_REQUEST: u64 = 4;
 
 #[test]
 fn test_route_matching_allocates_nothing() {
@@ -171,6 +171,57 @@ fn test_route_matching_allocates_nothing() {
         0,
         "route matching allocated"
     );
+}
+
+#[test]
+fn test_rewriting_a_head_allocates_nothing() {
+    use proxy_net::core::{FieldList, ForwardFacts, request_fields, response_fields};
+    use proxy_net::{ByNode, Endpoint, Forwarded, HostHeader, Pool, ProxyBuilder, Route};
+
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let config = ProxyBuilder::new()
+        .pool("p", Pool::new(["[2001:db8::5]:8080"]))
+        .route(Route::any().to("p").host_header(HostHeader::Endpoint))
+        .forwarded(Forwarded::both().by(ByNode::Listener))
+        .frame_facts(true)
+        .config()
+        .expect("config");
+    let route = config.routes().get(0).expect("route");
+    let endpoint: &Endpoint = &config.pools()[0].endpoints()[0];
+    let request: [(&str, &[u8]); 7] = [
+        ("Host", b"example.com:8443"),
+        ("Accept", b"*/*"),
+        ("Connection", b"keep-alive, x-a, x-b"),
+        ("X-A", b"1"),
+        ("Via", b"1.1 cdn, 1.0 other"),
+        ("X-Forwarded-For", b"203.0.113.9"),
+        ("Cookie", b"session=0123456789abcdef"),
+    ];
+    let response: [(&str, &[u8]); 3] = [
+        ("Content-Type", b"text/plain"),
+        ("Content-Length", b"5"),
+        ("Connection", b"close"),
+    ];
+    let facts = ForwardFacts::new(b"GET", b"/a?b=c", b"example.com:8443", endpoint)
+        .client("[2001:db8::7]:5000".parse().ok())
+        .listener("192.0.2.1:443".parse().ok())
+        .https(true);
+    let (mut out, mut target) = (FieldList::new(), Vec::new());
+    for round in 0..2 {
+        // The first round grows the buffers.
+        MINE.with(|m| m.set(0));
+        MINE_ON.with(|m| m.set(true));
+        for _ in 0..1_000 {
+            request_fields(&request, &facts, route, &config, &mut out, &mut target)
+                .expect("request");
+            response_fields(&response, route, &config, &mut out).expect("response");
+        }
+        MINE_ON.with(|m| m.set(false));
+        let count = MINE.with(std::cell::Cell::get);
+        assert!(round == 0 || count == 0, "{count} allocations");
+    }
 }
 
 #[test]

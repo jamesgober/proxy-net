@@ -112,18 +112,13 @@ fn test_response_rules_and_framing() {
             .no_via(),
     );
     let mut out = FieldList::new();
-    response_fields(
-        &[
-            ("Server", b"nginx"),
-            ("X-Powered-By", b"PHP/8"),
-            ("Content-Length", b"10"),
-            ("ETag", b"\"x\""),
-        ],
-        c.routes().get(0).expect("route"),
-        &c,
-        &mut out,
-    )
-    .expect("forward");
+    let upstream: [(&str, &[u8]); 4] = [
+        ("Server", b"nginx"),
+        ("X-Powered-By", b"PHP/8"),
+        ("Content-Length", b"10"),
+        ("ETag", b"\"x\""),
+    ];
+    response_fields(&upstream, c.routes().get(0).expect("route"), &c, &mut out).expect("forward");
     assert_eq!(
         out.iter().collect::<Vec<_>>(),
         [("etag", &b"\"x\""[..]), ("server", b"edge")]

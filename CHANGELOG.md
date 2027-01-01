@@ -24,6 +24,8 @@
 - `EndpointHealth::unproven`; `Balancer::choose`, `choose_proven`, `distrust`,
   and `is_unproven`, with `core::Choice` and `core::Trial`;
   `Exchange::is_repeatable`, `Event::UnprovenError`, and `Action::SecondTry`.
+- `core::FieldSource`: the fields `request_fields` and `response_fields` read.
+  Implement it to have them read your own store in place.
 
 ### Changed
 
@@ -43,6 +45,18 @@
   instead of going back to the pool.
 - An endpoint that is removed and added back while something still runs on it
   continues its count. Everything else about it starts fresh, as before.
+- `request_fields` and `response_fields` take any `FieldSource` instead of a
+  slice of pairs. Slices, arrays, and `Vec`s of pairs still work; an array
+  written in the call itself may need its type named
+  (`[(&str, &[u8]); 2]`).
+- Rewriting a request or response head allocates nothing once its buffers have
+  grown, except for a trusted `Forwarded` or `X-Forwarded-For` chain and more
+  than four unusual `Connection` options. The bytes written are the same.
+- Request heads are written by http-net's `ClientConn::write_head`, without
+  building a request first. Needs http-net 0.10.1 and parse-net 0.9.3.
+- A trusted `Forwarded` chain is read by parse-net 0.9.3's rules: one with
+  `proto=ws` or `proto=wss` is now kept, and one with the same parameter twice
+  in an element is replaced, as any chain that does not parse.
 
 ---
 
