@@ -264,8 +264,9 @@ mod tests {
         assert_eq!(ends(true, true, None), "unaccounted");
     }
 
-    /// Prints what the account costs per attempt, alone and with two threads
-    /// on one endpoint. Run in release:
+    /// Prints what the account costs a request with one attempt: alone, and
+    /// with two threads that do nothing else on one endpoint, which is the
+    /// worst case. Run in release:
     /// `cargo test --release --lib cost_of_the_account -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement"]
@@ -273,12 +274,21 @@ mod tests {
     fn test_cost_of_the_account() {
         const TIMES: u32 = 5_000_000;
         let counts = Arc::new(LoadCount::default());
+        #[cfg(feature = "serve")]
+        let requests = crate::observe::RequestCounts::default();
         let run = |counts: &Arc<LoadCount>| {
             for _ in 0..TIMES {
+                #[cfg(feature = "serve")]
+                crate::observe::Counters::add(&requests.started);
                 let mut a = Attempt::start(Arc::clone(counts));
                 a.sent();
                 a.head();
                 std::hint::black_box(a).end(Reached::Whole, Then::Settled);
+                #[cfg(feature = "serve")]
+                requests.end(
+                    std::hint::black_box(crate::observe::Verdict::Answered),
+                    serve_net::RequestEnd::Replied,
+                );
             }
         };
         let took = |threads: u32| {
@@ -292,7 +302,7 @@ mod tests {
         };
         run(&counts);
         let (alone, both) = (took(1), took(2));
-        eprintln!("account: {alone:.1} ns per attempt alone, {both:.1} ns with two threads");
+        eprintln!("account: {alone:.1} ns per request alone, {both:.1} ns with two threads");
         assert!(alone < 100.0, "{alone} ns");
     }
 }

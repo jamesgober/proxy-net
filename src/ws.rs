@@ -112,17 +112,17 @@ impl Sock {
 
 impl Read for &Sock {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        each!(self, s => (&*s).read(buf))
+        each!(self, s => { let mut s = s; s.read(buf) })
     }
 }
 
 impl Write for &Sock {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        each!(self, s => (&*s).write(buf))
+        each!(self, s => { let mut s = s; s.write(buf) })
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        each!(self, s => (&*s).flush())
+        each!(self, s => { let mut s = s; s.flush() })
     }
 }
 

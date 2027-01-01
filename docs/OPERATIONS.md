@@ -515,6 +515,24 @@ ramp comes on top: whichever takes longer decides. Until the first answer it
 gets one request at a time, so that takes one turn of the balancer and the
 time of one request. See [Health checks and ejection](#health-checks-and-ejection).
 
+How long that takes, from `restore_endpoint` until the server gets nine tenths
+of its fair share. Measured in CI on 2027-01-01 with four servers, eight
+clients, and three uploads in ten requests, all on one machine; the median of
+15 restarts (3 with the slow start), and the shortest and longest:
+
+| | Linux, reads | Linux, uploads | Windows, reads | Windows, uploads |
+|---|---|---|---|---|
+| no slow start | 0.7 ms (0.2 to 1.4) | 5.7 ms (3.9 to 333) | 20 ms (12 to 359) | 40 ms (17 to 736) |
+| `slow_start` of 4 s | 2.5 s (2.2 to 2.6) | 2.6 s (2.6 to 2.8) | 2.4 s (2.4 to 2.5) | 2.5 s (2.3 to 2.7) |
+| no slow start, `max_ejected(0)` | 0.5 ms (0.2 to 1.6) | 1.6 ms (0.2 to 305) | 2.8 ms (0.7 to 606) | 5.5 ms (1.0 to 542) |
+
+So a healthy server waits milliseconds, in the worst restart of these under a
+second, and a slow start is what takes time: it reaches nine tenths after about
+six tenths of its length. The last row has the rule for unproven servers off.
+It takes requests, not a fixed time: in a pool with little traffic it takes as
+long as five answers do. The test machines are shared, and the longest times
+are in the runs without the rule too.
+
 What to know:
 
 - WebSockets do not end by themselves. An application that wants a quick

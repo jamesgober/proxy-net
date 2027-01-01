@@ -99,7 +99,7 @@ Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection
 - [x] The calls a rolling restart needs (D-093, D-100): `wait_drained(pool, endpoint, within)`, which says empty, how much is left when the time runs out, or that it cannot know; `restore_endpoint(pool, endpoint)`, which ends a drain and lets the health checks readmit the server; `ready()`, whether this proxy is fit to serve. They stand on one count per server that survives reloads and includes bridged WebSockets.
 - [x] A server that was added or came back gets only requests that can be sent again, one at a time until its first good answer (D-102).
 - [x] An account of how every request and every attempt at a server ended, and the exchange walked over every order of events (D-103). The server's own count beside it waits for serve-net.
-- [ ] The time a healthy server takes to reach its full share, measured in CI with and without a slow start, in `docs/OPERATIONS.md`.
+- [x] The time a healthy server takes to reach its full share, measured in CI with and without a slow start, in `docs/OPERATIONS.md`.
 
 ## v0.11.0 - Beta
 Moved from 0.9 (D-092): the API freezes after its last planned addition, and the soak and the review run on the frozen code. The freeze also waits for the event loop (G-11), which may change what a `Connector` has to offer.
