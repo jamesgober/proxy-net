@@ -958,3 +958,90 @@ impl Drop for Forward {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{Connector, UpstreamIo};
+    use crate::core::TimeoutKind;
+    use crate::{Pool, PoolLimits, ProxyBuilder};
+
+    /// A server in memory that answers after a while.
+    struct Server(Duration);
+
+    struct Io(Duration, bool);
+
+    impl Connector for Server {
+        fn connect(
+            &self,
+            _: &crate::EndpointAddr,
+            _: &[u8],
+            _: Instant,
+        ) -> Result<Box<dyn UpstreamIo>, ErrorClass> {
+            Ok(Box::new(Io(self.0, false)))
+        }
+    }
+
+    impl UpstreamIo for Io {
+        fn send(&mut self, _: &[u8], _: Instant) -> Result<(), ErrorClass> {
+            self.1 = true;
+            Ok(())
+        }
+
+        fn recv(
+            &mut self,
+            buf: &mut [u8],
+            _: Instant,
+            kind: TimeoutKind,
+        ) -> Result<usize, ErrorClass> {
+            if !core::mem::take(&mut self.1) {
+                return Err(ErrorClass::Timeout(kind));
+            }
+            std::thread::sleep(self.0);
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            buf[..reply.len()].copy_from_slice(reply);
+            Ok(reply.len())
+        }
+
+        fn is_reusable(&mut self) -> bool {
+            true
+        }
+
+        fn close(&mut self) {}
+    }
+
+    /// What the adaptive limit learns from one request to a server that
+    /// takes `server` to answer, by a client that reads after `client`.
+    fn learned(server: Duration, client: Duration) -> Duration {
+        let limits = PoolLimits::default().adaptive_concurrency(true);
+        let proxy = ProxyBuilder::new()
+            .pool("app", Pool::new(["192.0.2.1:80"]).limits(limits))
+            .connector(Server(server))
+            .build()
+            .expect("build");
+        let parts = RequestParts {
+            method: "GET".into(),
+            target: "/".into(),
+            host: b"a.test".as_slice().into(),
+            ..RequestParts::default()
+        };
+        let mut f = proxy.forward(0, parts).expect("route");
+        f.push_body(b"", true).expect("request");
+        let _ = f.response().expect("response");
+        std::thread::sleep(client);
+        let mut body = Vec::new();
+        while !f.read_body(&mut body, 1024).expect("body") {}
+        drop(f);
+        let rt = proxy.shared.runtime();
+        let limit = rt.pools[0].adaptive.as_ref().expect("adaptive");
+        Duration::from_nanos(limit[0].average())
+    }
+
+    #[test]
+    fn test_the_adaptive_limit_learns_the_endpoints_time_only() {
+        let slow_server = learned(Duration::from_millis(100), Duration::ZERO);
+        assert!(slow_server >= Duration::from_millis(99), "{slow_server:?}");
+        let slow_client = learned(Duration::ZERO, Duration::from_secs(1));
+        assert!(slow_client < Duration::from_millis(500), "{slow_client:?}");
+    }
+}

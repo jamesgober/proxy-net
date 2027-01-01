@@ -342,7 +342,8 @@ What an operator sees:
   once always looks idle, and least connections and power of two choices would
   send it most of the traffic. While its share of 500 to 599 answers is at
   least 25 points above the best endpoint's, they give it at most the share of
-  its weight, as round robin would (0.9.1, D-095). It is not taken out: for
+  its weight, as round robin would (0.9.1, D-095). That includes a server that sheds load with 503 on
+  purpose. It is not taken out: for
   that, list the status in `on_status` or add an active check. Watch
   `EndpointHealth::failing`.
 - **Active checks.** `rise` successes in a row make an endpoint healthy, `fall`

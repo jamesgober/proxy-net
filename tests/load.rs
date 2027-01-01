@@ -157,23 +157,6 @@ fn test_latency_is_the_time_to_the_response_head() {
 }
 
 #[test]
-fn test_slow_clients_do_not_lower_the_adaptive_limit() {
-    let servers = Servers::new(&[Server(Duration::from_millis(10), 200)]);
-    let pool = Pool::new(Vec::<&str>::new())
-        .endpoint(endpoint(0).max_connections(8))
-        .limits(PoolLimits::default().adaptive_concurrency(true));
-    let p = proxy(pool, &servers);
-    for _ in 0..24 {
-        let _ = get(&p, Duration::ZERO);
-    }
-    for _ in 0..40 {
-        let _ = get(&p, Duration::from_millis(60));
-    }
-    let limit = health(&p, 0).adaptive_limit.expect("limit");
-    assert!(limit >= 6, "{limit}");
-}
-
-#[test]
 fn test_a_live_change_keeps_what_was_measured() {
     let servers = Servers::new(&[
         Server(Duration::from_millis(20), 200),
