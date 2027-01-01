@@ -59,7 +59,16 @@
 - A live change of `max_connections` applies to endpoints that stay. Their
   pooled connections are kept while the pool's TLS and PROXY protocol settings
   stay the same.
-- Every exchange gives its counts back when it ends, however it ends.
+- An upload that failed midway (over `max_request_body`, or the server stopped
+  taking it) kept its place in the server's counts. With
+  `PoolLimits::adaptive_concurrency` on (0.7.0 to 0.9.0, off by default), a
+  client could repeat that until every request to the server got a 503. Without
+  it (0.4.0 to 0.9.0), the server got less than its share with least
+  connections, power of two choices, and the hashing load bound.
+- After a live change that turned on TLS or the PROXY protocol for a pool, or
+  changed its TLS settings, pooled connections made before went on being used
+  for servers that kept their address (0.5.0 to 0.9.0). Requests could travel
+  unencrypted, or without the PROXY header. They are closed now.
 - A response with more than 64 fields is reported to `Observer::finished` as
   what the client got: 502 and `Limit(ResponseHead)`.
 
