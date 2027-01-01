@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use proxy_net::{Pool, ProxyBuilder, Route, Running};
+use proxy_net::{Endpoint, Pool, ProxyBuilder, Route, Running};
 
 /// An origin that records each request head and answers with its own name.
 fn origin(name: &'static str) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
@@ -102,21 +102,17 @@ fn test_a_chain_of_two_proxies_adds_each_hop_once() {
 fn test_a_loop_between_two_proxies_ends_with_508() {
     // `a` forwards to `b`, and `b` back to `a`: the request comes back to
     // `a` carrying a's own Via, and `a` refuses it.
-    let placeholder = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let a_listen = placeholder.local_addr().expect("addr");
-    drop(placeholder);
-    let (_b, b) = proxy("b", &[a_listen]);
-    let a = ProxyBuilder::new()
-        .via("a")
-        .pool("next", Pool::new([b.to_string()]))
-        .route(Route::any().to("next"))
-        .build()
-        .expect("build")
-        .serve(a_listen)
-        .expect("serve");
-    let r = get(a_listen);
+    // `a` gets its port first, and `b` is pointed at it afterwards.
+    let nowhere = SocketAddr::from(([192, 0, 2, 1], 80));
+    let (b_running, b) = proxy("b", &[nowhere]);
+    let (_a, a) = proxy("a", &[b]);
+    let to_a = Endpoint::parse(&a.to_string()).expect("endpoint");
+    b_running
+        .handle()
+        .set_endpoints("next", &[to_a])
+        .expect("change");
+    let r = get(a);
     assert!(r.starts_with("HTTP/1.1 508"), "{r}");
-    drop(a);
 }
 
 #[test]
