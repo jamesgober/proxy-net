@@ -159,7 +159,10 @@ fn test_wait_drained_waits_for_a_running_request_then_says_empty() {
     let soon = h.wait_drained("app", &up.name(), Duration::from_millis(30));
     assert_eq!(requests_left(soon), Some(1));
     up.go.store(true, Ordering::SeqCst);
-    assert_eq!(h.wait_drained("app", &up.name(), LONG), Drained::Empty);
+    assert!(matches!(
+        h.wait_drained("app", &up.name(), LONG),
+        Drained::Empty { .. }
+    ));
     // The connection that carried it is closed already, not kept.
     assert_eq!(h.health().pools[0].endpoints[0].open, 0);
     assert_eq!(status(client), 200);
@@ -214,7 +217,10 @@ fn test_requests_from_before_a_change_are_counted() {
     assert!(h.drain_endpoint("app", &up.name()));
     assert_eq!(requests_left(h.drained("app", &up.name())), Some(1));
     up.go.store(true, Ordering::SeqCst);
-    assert_eq!(h.wait_drained("app", &up.name(), LONG), Drained::Empty);
+    assert!(matches!(
+        h.wait_drained("app", &up.name(), LONG),
+        Drained::Empty { .. }
+    ));
     assert_eq!(status(client), 200);
 }
 
@@ -244,7 +250,10 @@ fn test_an_endpoint_removed_while_waiting_is_followed_to_its_end() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(!done.load(Ordering::SeqCst), "said empty too early");
     up.go.store(true, Ordering::SeqCst);
-    assert_eq!(waiting.join().expect("join"), Drained::Empty);
+    assert!(matches!(
+        waiting.join().expect("join"),
+        Drained::Empty { .. }
+    ));
     assert_eq!(status(client), 200);
 }
 
@@ -338,7 +347,10 @@ fn test_a_client_that_leaves_gives_its_place_back() {
     drop(send(addr, "/slow"));
     until("the request arrived", || up.served() >= 1);
     assert!(h.drain_endpoint("app", &up.name()));
-    assert_eq!(h.wait_drained("app", &up.name(), LONG), Drained::Empty);
+    assert!(matches!(
+        h.wait_drained("app", &up.name(), LONG),
+        Drained::Empty { .. }
+    ));
     until("its connection closed", || up.still_open() == 0);
 }
 
@@ -378,7 +390,10 @@ fn test_nothing_arrives_after_empty_and_nothing_is_lost() {
             let before = a.served();
             until("it takes requests", || a.served() > before);
             assert!(h.drain_endpoint("app", &a.name()));
-            assert_eq!(h.wait_drained("app", &a.name(), LONG), Drained::Empty);
+            assert!(matches!(
+                h.wait_drained("app", &a.name(), LONG),
+                Drained::Empty { .. }
+            ));
             let at_empty = a.served();
             if round % 2 == 0 {
                 // A live change in between must not reopen it.
@@ -518,7 +533,10 @@ mod websockets {
         until("the closed one left", || websockets(&h, &name) == 1);
         // One whose client is gone without a word.
         drop(b);
-        assert_eq!(h.wait_drained("app", &name, LONG), Drained::Empty);
+        assert!(matches!(
+            h.wait_drained("app", &name, LONG),
+            Drained::Empty { .. }
+        ));
     }
 
     #[test]
@@ -532,7 +550,10 @@ mod websockets {
             assert!(blocking::connect_with(s, &addr.to_string(), "/", &hs).is_err());
         }
         assert!(h.drain_endpoint("app", &up.name()));
-        assert_eq!(h.wait_drained("app", &up.name(), LONG), Drained::Empty);
+        assert!(matches!(
+            h.wait_drained("app", &up.name(), LONG),
+            Drained::Empty { .. }
+        ));
     }
 
     #[test]
@@ -558,9 +579,9 @@ mod websockets {
             assert_ne!(got, 101);
         }
         assert!(h.drain_endpoint("app", &name));
-        assert_eq!(
+        assert!(matches!(
             h.wait_drained("app", &name, Duration::from_secs(2)),
-            Drained::Empty
-        );
+            Drained::Empty { .. }
+        ));
     }
 }

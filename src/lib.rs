@@ -107,7 +107,9 @@ pub use route::Route;
 pub use upstream::{Cidr, ProxyProtocol, UpstreamRoots, UpstreamTls};
 
 #[cfg(feature = "client")]
-pub use observe::{Finished, NoObserver, Observer, ProxyStats};
+pub use crate::core::account::Attempts;
+#[cfg(feature = "client")]
+pub use observe::{Finished, NoObserver, Observer, ProxyStats, Requests};
 #[cfg(feature = "client")]
 pub use proxy::{
     DrainUnknown, Drained, EndpointHealth, HealthSnapshot, Listening, PoolHealth, PoolReadiness,

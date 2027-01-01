@@ -24,6 +24,12 @@
 - `EndpointHealth::unproven`; `Balancer::choose`, `choose_proven`, `distrust`,
   and `is_unproven`, with `core::Choice` and `core::Trial`;
   `Exchange::is_repeatable`, `Event::UnprovenError`, and `Action::SecondTry`.
+- `EndpointHealth::attempts` and `ProxyStats::requests`: how every attempt at
+  an endpoint and every request ended, each in exactly one of a few counters.
+  `Drained::Empty` carries the attempts of the endpoint that emptied. An
+  ending the proxy cannot name counts as `unaccounted`, which is always 0
+  unless the proxy has a fault. This is the proxy's half: whether a server
+  worked on a request it did not answer, only the server knows.
 - `core::FieldSource`: the fields `request_fields` and `response_fields` read.
   Implement it to have them read your own store in place.
 

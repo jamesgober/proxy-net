@@ -3,6 +3,9 @@
 
 #![cfg(feature = "ws")]
 
+#[path = "support/account.rs"]
+mod support;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -143,6 +146,20 @@ fn client(addr: SocketAddr, text: &str) -> TcpStream {
     s
 }
 
+/// Every ending is in the account, and `right` says it is the right one.
+fn ends(
+    h: &ProxyHandle,
+    what: &str,
+    right: impl Fn(&proxy_net::Requests, &proxy_net::Attempts) -> bool,
+) {
+    let (requests, attempts) = support::settled(h, what);
+    assert!(
+        right(&requests, &attempts[0]),
+        "{what}: {requests:?} {:?}",
+        attempts[0]
+    );
+}
+
 /// Enough of a body that the proxy has begun to pass it on.
 fn upload(s: &mut TcpStream) {
     s.write_all(&vec![b'x'; 200_000]).expect("write");
@@ -214,6 +231,9 @@ fn test_upgrades_the_server_turns_away() {
         assert_ne!(got, "101", "{how}");
         up.arrives();
         up.ends_soon(&h, how);
+        ends(&h, how, |r, a| {
+            (r.refused + r.failed, r.left, a.answered) == (1, 0, 1)
+        });
     }
 }
 
@@ -236,6 +256,9 @@ fn test_upgrades_whose_client_leaves() {
     assert_eq!(answer(&mut c), "101");
     drop(c);
     up.ends_soon(&h, "left after the 101");
+    ends(&h, "left", |r, a| {
+        (r.started, r.failed, r.refused, a.answered) == (2, 0, 0, 2)
+    });
 }
 
 #[test]
@@ -246,6 +269,7 @@ fn test_an_upgrade_the_upstream_does_not_answer_in_time() {
     let mut c = client(running.local_addr().expect("addr"), UPGRADE);
     assert_eq!(answer(&mut c), "504");
     up.ends_soon(&h, "no answer");
+    ends(&h, "no answer", |r, a| (r.failed, a.lost) == (1, 1));
 }
 
 #[test]
@@ -260,6 +284,7 @@ fn test_an_upgrade_while_the_proxy_stops() {
     std::thread::sleep(Duration::from_millis(50));
     up.go.store(true, Ordering::SeqCst);
     up.ends_soon(&h, "stopped");
+    let _ = support::settled(&h, "stopped");
     let _ = stop.join().expect("join");
 }
 
@@ -293,6 +318,12 @@ fn test_requests_whose_client_leaves() {
         std::thread::sleep(Duration::from_millis(50));
         drop(c);
         up.ends_soon(&h, what);
+        // A body that stops early is a malformed one to the inbound
+        // server, and a worker that waits for the upstream does not see its
+        // client go: then the time limit ends the request.
+        ends(&h, what, |r, a| {
+            (r.failed + r.left, a.lost + a.abandoned) == (1, 1)
+        });
     }
 }
 
@@ -317,6 +348,7 @@ fn test_uploads_that_go_wrong() {
         up.arrives();
         let _ = c.write_all(more.as_bytes());
         up.ends_soon(&h, what);
+        ends(&h, what, |r, a| (r.failed, a.lost + a.abandoned) == (1, 1));
     }
 }
 
@@ -333,6 +365,7 @@ fn test_replies_the_server_turns_away() {
         );
         assert_ne!(answer(&mut c), "200", "{how}");
         up.ends_soon(&h, how);
+        ends(&h, how, |r, a| (r.failed, a.abandoned + a.cut) == (1, 1));
     }
 }
 
@@ -349,4 +382,5 @@ fn test_an_upload_while_the_proxy_stops() {
     up.arrives();
     let _ = running.drain(Duration::from_millis(200));
     up.ends_soon(&h, "stopped");
+    let _ = support::settled(&h, "stopped");
 }

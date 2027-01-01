@@ -20,6 +20,7 @@ use ws_net::{ClientHandshake, Connection, Event, HeadReader};
 
 use crate::client::forward::prelude;
 use crate::client::runtime::Runtime;
+use crate::core::account::{Reached, Then};
 use crate::core::balance::WebSocketHold;
 use crate::core::{ErrorClass, FieldList, ForwardFacts, Outcome, request_fields};
 use crate::endpoint::EndpointAddr;
@@ -281,6 +282,8 @@ pub(crate) fn open(
         .get(id.index())
         .ok_or(ErrorClass::NoEndpoint)?;
     let timeouts = cfg.timeouts();
+    let mut attempt = prt.balancer.attempt(id);
+    let mut reached = Reached::Nothing;
     let result = (|| {
         let deadline = Instant::now() + timeouts.connect_value();
         let mut stream = dial(endpoint.addr(), cfg.guards_names(), deadline)?;
@@ -351,6 +354,10 @@ pub(crate) fn open(
         // The plaintext received so far: the 101, then any frames after it.
         let mut buf: Vec<u8> = Vec::with_capacity(1024);
         let mut at = 0;
+        reached = Reached::Sending;
+        if let Some(a) = attempt.as_mut() {
+            a.sent();
+        }
         while at < out.len() {
             match wire.send(&out[at..]) {
                 Ok(0) => read_more(&stream, &mut wire, &mut buf, head_deadline)?,
@@ -359,6 +366,11 @@ pub(crate) fn open(
             }
         }
         let mut reader = HeadReader::new();
+        let mut head = || {
+            if let Some(a) = attempt.as_mut() {
+                a.head();
+            }
+        };
         let (protocol, conn, leftover) = loop {
             if buf.len() > 16 * 1024 {
                 return Err(ErrorClass::UpstreamProtocol);
@@ -372,10 +384,19 @@ pub(crate) fn open(
                         None => None,
                     };
                     let conn = hs.connection(&verified);
+                    head();
+                    reached = Reached::Whole;
                     break (protocol, conn, buf[len..].to_vec());
                 }
                 Ok(None) => read_more(&stream, &mut wire, &mut buf, head_deadline)?,
-                Err(_) => return Err(ErrorClass::UpstreamProtocol),
+                Err(_) => {
+                    // It answered, and not with a 101 we can use.
+                    if buf.starts_with(b"HTTP/1.1 ") {
+                        head();
+                        reached = Reached::Head;
+                    }
+                    return Err(ErrorClass::UpstreamProtocol);
+                }
             }
         };
         let mut conn = conn;
@@ -393,6 +414,9 @@ pub(crate) fn open(
         );
         Ok(protocol)
     })();
+    if let Some(a) = attempt {
+        a.end(reached, Then::Settled);
+    }
     let outcome = match &result {
         Ok(_) => Outcome::Success,
         Err(c) => Outcome::from(*c),

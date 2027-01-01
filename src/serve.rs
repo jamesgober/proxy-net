@@ -20,7 +20,7 @@ use crate::config::ProxyBuilder;
 use crate::core::{
     BodyFacts, ErrorClass, LimitKind, RefusalKind, RouteMatch, check_request, detect_loop,
 };
-use crate::observe::Counters;
+use crate::observe::{Counters, Verdict};
 use crate::pool::{HashKey, Pool};
 use crate::proxy::{Listening, Proxy, ProxyError, ProxyHandle};
 
@@ -357,6 +357,15 @@ impl fmt::Debug for ProxyService {
 struct Current {
     connection: serve_net::ConnectionId,
     seq: serve_net::RequestSeq,
+    /// The forwarding, until it is over.
+    work: Option<Work>,
+    /// How it ended. Read by `done`.
+    verdict: Option<Verdict>,
+}
+
+/// One request being forwarded, with its place under
+/// `Limits::max_exchanges`.
+struct Work {
     forward: Forward,
     relaying: bool,
     /// Gives this exchange's place under `Limits::max_exchanges` back.
@@ -366,7 +375,7 @@ struct Current {
     buf: Vec<u8>,
 }
 
-impl Drop for Current {
+impl Drop for Work {
     fn drop(&mut self) {
         let _ = self.counters.active.fetch_sub(1, Ordering::Relaxed);
         spare::give_bytes(core::mem::take(&mut self.buf));
@@ -374,6 +383,13 @@ impl Drop for Current {
 }
 
 impl Current {
+    /// Ends the forwarding; what is left is how it ended.
+    fn finish(&mut self) {
+        if let Some(work) = self.work.take() {
+            self.verdict = work.forward.verdict();
+        }
+    }
+
     fn is(&self, env: &Envelope) -> bool {
         self.connection == env.connection() && self.seq == env.seq()
     }
@@ -386,11 +402,24 @@ thread_local! {
     static CURRENT: RefCell<Vec<Current>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Ends the exchange of the request `env` names, if it is still here.
-fn forget(slots: &mut Vec<Current>, env: &Envelope) {
-    if let Some(i) = slots.iter().position(|c| c.is(env)) {
-        drop(slots.swap_remove(i));
-    }
+/// What `head` made of a request, in the envelope's word. A forwarded one has
+/// the configuration's generation above and its route, from 1, below; these
+/// have no route.
+const UNSAID: u64 = 0;
+const REFUSED: u64 = 3 << 32;
+const FAILED: u64 = 1 << 32;
+const UPGRADES: u64 = 2 << 32;
+
+/// The request `env` names was turned away before it was forwarded.
+fn turned_away(env: &Envelope) {
+    CURRENT.with(|cell| {
+        cell.borrow_mut().push(Current {
+            connection: env.connection(),
+            seq: env.seq(),
+            work: None,
+            verdict: Some(Verdict::Refused),
+        });
+    });
 }
 
 fn host_of<'a>(head: &HttpHead<'a>) -> &'a [u8] {
@@ -400,6 +429,12 @@ fn host_of<'a>(head: &HttpHead<'a>) -> &'a [u8] {
 }
 
 impl ProxyService {
+    /// Turns a request away: no endpoint is asked.
+    fn turn_away(&self, rt: &Runtime, env: &mut Envelope, class: ErrorClass) -> HeadAction {
+        env.set_user_word(REFUSED);
+        self.refuse(rt, class)
+    }
+
     fn refuse(&self, rt: &Runtime, class: ErrorClass) -> HeadAction {
         Counters::add(&rt.counters.refused);
         rt.observer.refused(class);
@@ -470,7 +505,7 @@ impl ProxyService {
                 .any(|p| p.trim_ascii().eq_ignore_ascii_case(b"websocket"))
         });
         if !wants_websocket || head.method_str() != "GET" {
-            return self.refuse(rt, ErrorClass::Refused(RefusalKind::Method));
+            return self.turn_away(rt, env, ErrorClass::Refused(RefusalKind::Method));
         }
         let target = match head.query() {
             Some(q) => format!("{}?{}", head.path(), q),
@@ -489,6 +524,7 @@ impl ProxyService {
         if !crate::ws::can_be_accepted(&up.fields) {
             // serve-net refuses it in its own words; the upstream is not
             // asked at all.
+            env.set_user_word(REFUSED);
             let service = Arc::new(crate::ws::BridgeService {
                 bridges: Arc::clone(&self.bridges),
             });
@@ -504,9 +540,13 @@ impl ProxyService {
                 if let Some(p) = protocol {
                     t = t.subprotocol(p);
                 }
+                env.set_user_word(UPGRADES);
                 HeadAction::Upgrade(serve_net::UpgradeTarget::WebSocket(t))
             }
-            Err(class) => self.refuse(rt, class),
+            Err(class) => {
+                env.set_user_word(FAILED);
+                self.refuse(rt, class)
+            }
         }
     }
 
@@ -598,8 +638,10 @@ fn cookie(field: Option<&[u8]>, name: &str) -> Option<Vec<u8>> {
 impl HttpService for ProxyService {
     fn head(&self, head: &HttpHead<'_>, env: &mut Envelope) -> HeadAction {
         let rt = self.shared.runtime();
+        Counters::add(&rt.counters.requests.started);
+        env.set_user_word(UNSAID);
         if env.tls().is_some_and(|t| t.alpn() == Some(&b"h2"[..])) {
-            return self.refuse(&rt, ErrorClass::Refused(RefusalKind::Protocol));
+            return self.turn_away(&rt, env, ErrorClass::Refused(RefusalKind::Protocol));
         }
         let config = &rt.config;
         let method = head.method_str().as_bytes();
@@ -610,18 +652,18 @@ impl HttpService for ProxyService {
             RouteMatch::Route { index, route } => (index, route),
             RouteMatch::UnknownHost => {
                 return self
-                    .refuse(&rt, ErrorClass::Refused(RefusalKind::UnknownHost))
+                    .turn_away(&rt, env, ErrorClass::Refused(RefusalKind::UnknownHost))
                     .with_status(config.unknown_host().status());
             }
-            _ => return self.refuse(&rt, ErrorClass::Refused(RefusalKind::NoRoute)),
+            _ => return self.turn_away(&rt, env, ErrorClass::Refused(RefusalKind::NoRoute)),
         };
         if let Some(p) = config.via() {
             if detect_loop(head.header_all("via"), p) {
-                return self.refuse(&rt, ErrorClass::Loop);
+                return self.turn_away(&rt, env, ErrorClass::Loop);
             }
         }
         if let Err(class) = check_request(method, head.path().as_bytes(), has_body(head), route.1) {
-            return self.refuse(&rt, class);
+            return self.turn_away(&rt, env, class);
         }
         #[cfg(feature = "ws")]
         if head.is_upgrade() && route.1.websocket() {
@@ -645,11 +687,14 @@ impl HttpService for ProxyService {
         if fresh {
             let (route, pool) = match self.resolve(&rt, request.head(), env.user_word()) {
                 Ok(found) => found,
-                Err(f) => return ProxyService::answer(f, reply),
+                Err(f) => {
+                    turned_away(env);
+                    return ProxyService::answer(f, reply);
+                }
             };
             let mut parts = self.parts(&rt, request.head(), pool);
             // A place under `Limits::max_exchanges`, given back when
-            // `Current` drops (the exchange ended, or `done` cleared it).
+            // `Work` drops (the exchange ended, or `done` cleared it).
             let counters = Arc::clone(&self.shared.counters);
             let max = u64::from(rt.config.limits().max_exchanges_value());
             if counters.active.fetch_add(1, Ordering::Relaxed) >= max {
@@ -660,6 +705,7 @@ impl HttpService for ProxyService {
                     class: ErrorClass::Limit(LimitKind::Exchanges),
                     status: Some(503),
                 };
+                turned_away(env);
                 return ProxyService::answer(failure, reply);
             }
             let forward = Forward::new(Arc::clone(&rt), route, pool, parts);
@@ -671,22 +717,28 @@ impl HttpService for ProxyService {
                 slots.push(Current {
                     connection: env.connection(),
                     seq: env.seq(),
-                    forward,
-                    relaying: false,
-                    counters,
-                    sized: None,
-                    buf: spare::bytes(),
+                    work: Some(Work {
+                        forward,
+                        relaying: false,
+                        counters,
+                        sized: None,
+                        buf: spare::bytes(),
+                    }),
+                    verdict: None,
                 });
             });
         }
         CURRENT.with(|cell| {
             let mut slots = cell.borrow_mut();
-            let Some(current) = slots.iter_mut().find(|c| c.is(env)) else {
+            let Some(slot) = slots.iter_mut().find(|c| c.is(env)) else {
+                return Outcome::Close;
+            };
+            let Some(current) = slot.work.as_mut() else {
                 return Outcome::Close;
             };
             if !current.relaying {
                 if let Err(f) = current.forward.push_body(piece, last) {
-                    forget(&mut slots, env);
+                    slot.finish();
                     return ProxyService::answer(f, reply);
                 }
                 if !last {
@@ -695,7 +747,7 @@ impl HttpService for ProxyService {
                 let start = match current.forward.response() {
                     Ok(start) => start,
                     Err(f) => {
-                        forget(&mut slots, env);
+                        slot.finish();
                         return ProxyService::answer(f, reply);
                     }
                 };
@@ -704,7 +756,7 @@ impl HttpService for ProxyService {
                         .forward
                         .refuse_response(ErrorClass::Limit(LimitKind::ResponseHead));
                     spare::give_list(start.fields);
-                    forget(&mut slots, env);
+                    slot.finish();
                     return ProxyService::answer(f, reply);
                 }
                 let _ = reply.status(start.status);
@@ -716,7 +768,7 @@ impl HttpService for ProxyService {
                 if !start.has_body {
                     let mut ignored = Vec::new();
                     let _ = current.forward.read_body(&mut ignored, 0);
-                    forget(&mut slots, env);
+                    slot.finish();
                     return Outcome::Done;
                 }
                 current.relaying = true;
@@ -731,14 +783,14 @@ impl HttpService for ProxyService {
                     };
                     let _ = stream.send(&current.buf);
                     if ended {
-                        forget(&mut slots, env);
+                        slot.finish();
                         Outcome::Done
                     } else {
                         Outcome::More
                     }
                 }
                 Err(_) => {
-                    forget(&mut slots, env);
+                    slot.finish();
                     Outcome::Close
                 }
             }
@@ -752,9 +804,32 @@ impl HttpService for ProxyService {
         if finished.end != serve_net::RequestEnd::Upgraded {
             self.bridges.forget(env.connection());
         }
-        #[cfg(not(feature = "ws"))]
-        let _ = finished;
-        CURRENT.with(|cell| forget(&mut cell.borrow_mut(), env));
+        let ended = CURRENT.with(|cell| {
+            let mut slots = cell.borrow_mut();
+            let i = slots.iter().position(|c| c.is(env))?;
+            Some(slots.swap_remove(i))
+        });
+        let verdict = match ended {
+            Some(Current { work: Some(w), .. })
+                if finished.end != serve_net::RequestEnd::Replied =>
+            {
+                // serve-net ended it while it was being forwarded.
+                if w.forward.asked() {
+                    Verdict::Failed
+                } else {
+                    Verdict::Refused
+                }
+            }
+            Some(slot) => slot.verdict.unwrap_or(Verdict::Missing),
+            None => match env.user_word() {
+                UNSAID => Verdict::Missing,
+                REFUSED => Verdict::Refused,
+                FAILED => Verdict::Failed,
+                UPGRADES => Verdict::Answered,
+                _ => Verdict::Passed,
+            },
+        };
+        self.shared.counters.requests.end(verdict, finished.end);
     }
 
     fn reads_replied_at(&self) -> bool {

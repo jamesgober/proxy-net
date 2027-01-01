@@ -4,6 +4,9 @@
 
 #![cfg(feature = "client")]
 
+#[path = "support/account.rs"]
+mod support;
+
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -322,6 +325,7 @@ fn test_every_ending_gives_the_place_back() {
         for e in &health.pools[0].endpoints {
             assert_eq!(e.active, 0, "{does:?}: still counted");
         }
+        let _ = support::settled(&s.proxy.handle(), "unproven");
     }
 }
 
@@ -410,6 +414,7 @@ fn test_an_error_from_an_unproven_server_is_tried_once_on_a_proven_one() {
         assert_eq!(s.send("GET").0, 503);
     }
     assert_eq!(s.servers.got(A) + s.servers.got(C), 1);
+    let _ = support::settled(&s.proxy.handle(), "unproven");
 }
 
 #[test]
@@ -426,6 +431,7 @@ fn test_its_own_error_reaches_the_client_when_there_is_no_second_try() {
         assert!(seen.contains(&(507, B.into())), "{seen:?}");
         let health = s.proxy.handle().health();
         assert!(health.pools[0].endpoints.iter().all(|e| e.active == 0));
+        let _ = support::settled(&s.proxy.handle(), "unproven");
     }
 }
 

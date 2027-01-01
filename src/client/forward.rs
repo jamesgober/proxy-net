@@ -12,11 +12,14 @@ use http_net::{BodyFraming, ClientConn, ClientEvent, HttpError, OutgoingBody, Re
 use super::pool::{Taken, UpstreamConn};
 use super::runtime::Runtime;
 use super::spare;
+use crate::core::account::{Attempt, Reached, Then};
 use crate::core::{
     Action, BodyFacts, EndpointId, ErrorClass, Event, Exchange, FieldList, FieldSource,
     ForwardFacts, LimitKind, Outcome, RefusalKind, Tick, Trial, is_idempotent, request_fields,
     response_fields,
 };
+#[cfg(feature = "serve")]
+use crate::observe::Verdict;
 use crate::observe::{Counters, Finished};
 
 /// A request as the forwarder needs it, owned (the inbound engine's view
@@ -222,6 +225,11 @@ pub struct Forward {
     unproven: bool,
     /// The single place on an endpoint that has not answered well yet.
     trial: Option<Trial>,
+    /// This attempt in the endpoint's account.
+    attempt: Option<Attempt>,
+    /// The one before, sent without an answer, until the request is sent
+    /// again or not.
+    unanswered: Option<Attempt>,
 }
 
 impl std::fmt::Debug for Forward {
@@ -258,6 +266,8 @@ impl Forward {
             next: None,
             unproven: false,
             trial: None,
+            attempt: None,
+            unanswered: None,
             deadline: now,
             out: spare::bytes(),
             started: now,
@@ -274,11 +284,34 @@ impl Forward {
         }
     }
 
+    /// Whether an endpoint was asked, or there was none to ask.
+    #[cfg(feature = "serve")]
+    pub(crate) fn asked(&self) -> bool {
+        self.exchange.is_some()
+    }
+
+    /// How it ended, once it is over.
+    #[cfg(feature = "serve")]
+    pub(crate) fn verdict(&self) -> Option<Verdict> {
+        match self.failure {
+            _ if !self.over => None,
+            None => Some(Verdict::Answered),
+            Some(ErrorClass::ClientGone) => Some(Verdict::Left),
+            Some(
+                ErrorClass::Refused(_)
+                | ErrorClass::Loop
+                | ErrorClass::Limit(LimitKind::RequestBody),
+            ) if !self.asked() => Some(Verdict::Refused),
+            Some(_) => Some(Verdict::Failed),
+        }
+    }
+
     fn fail(&mut self, f: Failure) -> Failure {
         if !self.over {
             self.over = true;
             self.failure = Some(f.class);
             self.status = f.status;
+            self.end_attempt(Then::Settled);
             self.drop_conn();
             self.unbalance();
         }
@@ -446,6 +479,8 @@ impl Forward {
                     match picked {
                         Some(id) => {
                             self.balanced = Some(id);
+                            self.attempt =
+                                rt.pools.get(self.pool).and_then(|p| p.balancer.attempt(id));
                             if let (Some(cfg), Some(e)) = (
                                 rt.config.pool_at(self.pool),
                                 rt.config
@@ -528,6 +563,7 @@ impl Forward {
                 }
                 Action::Retry { class } => {
                     self.head = None;
+                    self.end_attempt(Then::Again);
                     self.record_failure(class);
                     if self.retry_granted(class) {
                         self.event(Event::RetryGranted)
@@ -551,6 +587,7 @@ impl Forward {
                     let class = ErrorClass::UpstreamStatus;
                     if next.is_some() && self.retry_granted(class) {
                         self.head = None;
+                        self.end_attempt(Then::Again);
                         self.record_failure(class);
                         self.next = next;
                         self.unproven = false;
@@ -563,6 +600,7 @@ impl Forward {
                     }
                 }
                 Action::Fail { class, status } => {
+                    self.end_attempt(Then::Settled);
                     self.record_failure(class);
                     return Err(self.fail(Failure { class, status }));
                 }
@@ -670,9 +708,8 @@ impl Forward {
         }
     }
 
-    /// Writes the request head and the held body; `Ok(true)` when the whole
-    /// request went out, `Ok(false)` when the rest of the body streams.
-    fn send_head(&mut self) -> Result<bool, Failure> {
+    /// Writes the request into `out`.
+    fn build_request(&mut self) -> Result<(), Failure> {
         let rt = Arc::clone(&self.rt);
         let config = &rt.config;
         let (Some(route), Some(id)) = (config.routes().get(self.route), self.endpoint) else {
@@ -740,6 +777,28 @@ impl Forward {
         if has_body && self.body_complete {
             conn.http.end_body(&mut self.out).map_err(invalid)?;
         }
+        Ok(())
+    }
+
+    /// Writes the request head and the held body; `Ok(true)` when the whole
+    /// request went out, `Ok(false)` when the rest of the body streams.
+    fn send_head(&mut self) -> Result<bool, Failure> {
+        if let Err(f) = self.build_request() {
+            if let Some(a) = self.attempt.as_mut() {
+                a.not_sent();
+            }
+            return Err(f);
+        }
+        // From here on the endpoint may have it, also when the send fails.
+        if let Some(a) = self.attempt.as_mut() {
+            a.sent();
+        }
+        if let Some(before) = self.unanswered.take() {
+            before.end(Reached::Sending, Then::Again);
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return Err(Failure::new(ErrorClass::UpstreamReset));
+        };
         conn.io
             .send(&self.out, self.deadline)
             .map_err(Failure::new)?;
@@ -769,6 +828,7 @@ impl Forward {
         // upstream closed as the request went out); a head cut short is a
         // malformed response (D-085).
         let mut got_any = false;
+        let attempt = &mut self.attempt;
         loop {
             match conn.http.poll() {
                 Ok(ClientEvent::Response(head)) => {
@@ -780,6 +840,9 @@ impl Forward {
                     {
                         spare::give_list(list);
                         return Err(c);
+                    }
+                    if let Some(a) = attempt {
+                        a.head();
                     }
                     list.remove("date");
                     let has_body = !(head_request || status == 204 || status == 304);
@@ -900,6 +963,7 @@ impl Forward {
             Action::Fail { class, status } => (class, status),
             _ => (ErrorClass::UpstreamProtocol, None),
         };
+        self.end_attempt(Then::Settled);
         self.record_failure(class);
         self.fail(Failure { class, status })
     }
@@ -916,6 +980,7 @@ impl Forward {
         self.rt.response_size(self.route, self.bytes_down);
         self.status = self.status.or(Some(200));
         Counters::add(&self.rt.counters.succeeded);
+        self.end_attempt(Then::Settled);
         if let (Some(mut conn), Some(id)) = (self.conn.take(), self.endpoint) {
             conn.exchanges = conn.exchanges.saturating_add(1);
             let max_idle = self
@@ -965,6 +1030,31 @@ impl Forward {
         self.unbalance();
     }
 
+    /// Ends this attempt in the endpoint's account, before its count goes
+    /// down. One that was sent and not answered waits when the request may be
+    /// sent again: only then is it known which it is.
+    fn end_attempt(&mut self, then: Then) {
+        let reached = self
+            .exchange
+            .as_ref()
+            .map_or(Reached::Nothing, Exchange::reached);
+        if let Some(a) = self.attempt.take() {
+            if then == Then::Again && reached == Reached::Sending {
+                self.unanswered = Some(a);
+            } else {
+                a.end(reached, then);
+            }
+        } else if let (Some(id), Some(p)) = (self.balanced, self.rt.pools.get(self.pool)) {
+            // The endpoint was chosen and no attempt begun: a fault.
+            drop(p.balancer.attempt(id));
+        }
+        if then != Then::Again {
+            if let Some(a) = self.unanswered.take() {
+                a.end(Reached::Sending, then);
+            }
+        }
+    }
+
     /// Ends the current attempt's counts, and its connection first when the
     /// attempt still has one: an endpoint counted empty has none of ours in
     /// use. What the balancer and the adaptive limit learn is the endpoint's
@@ -1011,6 +1101,7 @@ impl Forward {
         if !self.over {
             self.over = true;
             self.failure = Some(ErrorClass::ClientGone);
+            self.end_attempt(Then::GivenUp);
             self.drop_conn();
             self.unbalance();
         }

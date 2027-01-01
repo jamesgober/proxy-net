@@ -12,6 +12,7 @@ use crate::client::discovery::allowed;
 use crate::client::forward::{Forward, RequestParts};
 use crate::client::runtime::{Runtime, Shared};
 use crate::config::{Config, ProxyBuilder};
+use crate::core::account::Attempts;
 use crate::core::{EndpointId, EndpointState};
 use crate::endpoint::{Endpoint, EndpointAddr};
 use crate::error::ConfigError;
@@ -237,6 +238,7 @@ impl ProxyHandle {
                                 .map(|l| l.limit()),
                             failing: p.balancer.is_failing(id),
                             unproven: p.balancer.is_unproven(id),
+                            attempts: p.balancer.attempts(id),
                         }
                     })
                     .collect(),
@@ -338,7 +340,10 @@ impl ProxyHandle {
     /// let server = Endpoint::parse("127.0.0.1:3000")?.addr().clone();
     /// handle.drain_endpoint("default", &server);
     /// match handle.wait_drained("default", &server, Duration::from_secs(30)) {
-    ///     Drained::Empty => replace(),
+    ///     Drained::Empty { attempts, .. } => {
+    ///         println!("{} sent and not answered", attempts.lost);
+    ///         replace();
+    ///     }
     ///     Drained::Left { requests, websockets, .. } => {
     ///         println!("still {requests} requests and {websockets} WebSockets");
     ///     }
@@ -349,11 +354,21 @@ impl ProxyHandle {
     /// ```
     pub fn wait_drained(&self, pool: &str, endpoint: &EndpointAddr, within: Duration) -> Drained {
         let begun = Instant::now();
-        let mut last = None;
+        let (mut last, mut empty) = (None, None);
         loop {
             let now = self.shared.drained(pool, endpoint, &mut last);
             let left = within.saturating_sub(begun.elapsed());
-            if !matches!(now, Drained::Left { .. }) || left.is_zero() {
+            let wait = match now {
+                Drained::Left { .. } => true,
+                // The last one may be between two attempts, where it is not
+                // settled yet how the first ended.
+                Drained::Empty { attempts } => {
+                    let since = *empty.get_or_insert_with(Instant::now);
+                    attempts.running() > 0 && since.elapsed() < SETTLE
+                }
+                Drained::Unknown(_) => false,
+            };
+            if !wait || left.is_zero() {
                 return now;
             }
             std::thread::sleep(left.min(LOOK_EVERY));
@@ -402,6 +417,9 @@ impl ProxyHandle {
 /// so requests pay nothing for it.
 const LOOK_EVERY: Duration = Duration::from_millis(5);
 
+/// How long `wait_drained` waits for the account of an empty endpoint.
+const SETTLE: Duration = Duration::from_secs(1);
+
 /// What is left on an endpoint, from [`ProxyHandle::drained`] and
 /// [`ProxyHandle::wait_drained`].
 #[non_exhaustive]
@@ -409,7 +427,11 @@ const LOOK_EVERY: Duration = Duration::from_millis(5);
 pub enum Drained {
     /// Nothing of this proxy runs on it, and nothing will until the drain
     /// ends.
-    Empty,
+    #[non_exhaustive]
+    Empty {
+        /// How the attempts at it ended since it joined the configuration.
+        attempts: Attempts,
+    },
     /// These are still running on it.
     #[non_exhaustive]
     Left {
@@ -529,4 +551,6 @@ pub struct EndpointHealth {
     /// repeatable requests only, and one at a time until its first good
     /// answer (0.10).
     pub unproven: bool,
+    /// How the attempts at it ended since it joined the configuration (0.10).
+    pub attempts: Attempts,
 }

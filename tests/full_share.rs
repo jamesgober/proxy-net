@@ -119,7 +119,7 @@ fn measure(name: &str, pool: impl Fn(Pool) -> Pool, rounds: usize) -> [Duration;
         for _ in 0..rounds {
             assert!(h.drain_endpoint("app", &back));
             let left = h.wait_drained("app", &back, Duration::from_secs(10));
-            assert_eq!(left, Drained::Empty);
+            assert!(matches!(left, Drained::Empty { .. }));
             log.lock().expect("lock").clear();
             let at = Instant::now();
             assert!(h.restore_endpoint("app", &back));

@@ -7,6 +7,8 @@
 
 use core::time::Duration;
 
+#[cfg(feature = "client")]
+use super::account::Reached;
 use super::budget::is_idempotent;
 use super::class::{ErrorClass, TimeoutKind};
 use super::health::EndpointId;
@@ -186,6 +188,9 @@ pub struct Exchange {
     relayed: bool,
     early: bool,
     second_used: bool,
+    /// How far the current attempt came.
+    #[cfg(feature = "client")]
+    reached: Reached,
     last: Option<ErrorClass>,
     deadline: Option<(Tick, TimeoutKind)>,
     total: Option<Tick>,
@@ -222,6 +227,8 @@ impl Exchange {
             relayed: false,
             early: false,
             second_used: false,
+            #[cfg(feature = "client")]
+            reached: Reached::Nothing,
             last: None,
             deadline: None,
             total: t.total_value().map(|d| now.after(d)),
@@ -269,6 +276,12 @@ impl Exchange {
     /// True when the exchange finished or failed.
     pub fn is_over(&self) -> bool {
         matches!(self.state, State::Done | State::Failed)
+    }
+
+    /// How far the current attempt came.
+    #[cfg(feature = "client")]
+    pub(crate) fn reached(&self) -> Reached {
+        self.reached
     }
 
     /// The next deadline, for the caller's timer.
@@ -328,6 +341,14 @@ impl Exchange {
         if self.is_over() {
             return Action::Nothing;
         }
+        // Before the time limit is looked at: what happened has happened.
+        #[cfg(feature = "client")]
+        match event {
+            Event::Picked(_) => self.reached = Reached::Nothing,
+            Event::ResponseHead(_) | Event::UnprovenError(_) => self.reached = Reached::Head,
+            Event::ResponseEnd { .. } => self.reached = Reached::Whole,
+            _ => {}
+        }
         if event == Event::ClientGone {
             return self.fail(ErrorClass::ClientGone);
         }
@@ -363,6 +384,10 @@ impl Exchange {
             },
             (State::Connecting, Event::Connected) => {
                 self.state = State::Sending;
+                #[cfg(feature = "client")]
+                {
+                    self.reached = Reached::Sending;
+                }
                 let deadline = self.arm(now, self.write_idle, TimeoutKind::WriteIdle);
                 Action::Send { deadline }
             }
@@ -470,6 +495,8 @@ impl Exchange {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+
     use super::*;
     use crate::core::{ErrorClass, LimitKind};
     use crate::{Pool, PoolConfig, ProxyBuilder, Retry, Timeouts};
@@ -500,6 +527,132 @@ mod tests {
             ex.on(Event::Connected, Tick(0)),
             Action::Send { .. }
         ));
+    }
+
+    /// An exchange somewhere on its way, with what was seen of it.
+    struct Seen {
+        ex: Exchange,
+        now: Tick,
+        sends: u8,
+        relayed: bool,
+    }
+
+    /// Every order of events there is, from every state that can be reached:
+    /// states are remembered, so the walk ends by itself. Returns how many
+    /// states it saw.
+    fn walk(method: &[u8], held: bool, pool: &PoolConfig) -> usize {
+        let once = !is_idempotent(method) || !held;
+        let ended = [
+            ErrorClass::Connect,
+            ErrorClass::UpstreamReset,
+            ErrorClass::UpstreamProtocol,
+        ];
+        let mut events = vec![
+            Event::Start,
+            Event::Picked(EndpointId(0)),
+            Event::Picked(EndpointId(1)),
+            Event::NoEndpoint,
+            Event::Connected,
+            Event::Sent,
+            Event::Progress,
+            Event::ResponseHead(200),
+            Event::ResponseHead(503),
+            Event::UnprovenError(500),
+            Event::UnprovenError(503),
+            Event::ResponseEnd { reusable: true },
+            Event::ClientGone,
+            Event::RetryGranted,
+            Event::RetryDenied,
+            Event::Tick,
+        ];
+        events.extend(ended.map(Event::ConnectFailed));
+        events.extend(ended.map(Event::UpstreamFailed));
+        let mut known = alloc::collections::BTreeSet::new();
+        let mut open = vec![Seen {
+            ex: Exchange::new(method, held, pool, Tick(0)),
+            now: Tick(0),
+            sends: 0,
+            relayed: false,
+        }];
+        while let Some(at) = open.pop() {
+            let waits = matches!(
+                at.ex.state,
+                State::Connecting
+                    | State::Sending
+                    | State::Awaiting
+                    | State::Relaying
+                    | State::Backoff
+            );
+            assert!(!waits || at.ex.deadline().is_some(), "{:?}", at.ex);
+            for &event in &events {
+                let mut ex = at.ex.clone();
+                // Time passes up to the next deadline; the rest is at once.
+                let now = match (event, ex.deadline()) {
+                    (Event::Tick, Some(d)) => d.max(at.now),
+                    _ => at.now,
+                };
+                let action = ex.on(event, now);
+                let what = format!("{:?} then {event:?}: {action:?}", at.ex);
+                if at.ex.is_over() {
+                    assert_eq!(action, Action::Nothing, "ended twice: {what}");
+                    continue;
+                }
+                let ends = matches!(action, Action::Finish { .. } | Action::Fail { .. });
+                assert_eq!(ends, ex.is_over(), "{what}");
+                assert!(
+                    event != Event::Tick || !waits || action != Action::Nothing,
+                    "its time passed and nothing happened: {what}"
+                );
+                let mut next = Seen {
+                    ex,
+                    now,
+                    sends: at.sends,
+                    relayed: at.relayed,
+                };
+                match action {
+                    Action::Send { .. } if event == Event::Connected => {
+                        next.sends += 1;
+                        assert!(next.sends == 1 || !once, "sent again: {what}");
+                    }
+                    Action::Relay { .. } => next.relayed = true,
+                    Action::Pick { attempt } => {
+                        assert!(!at.relayed, "again after the answer began: {what}");
+                        assert!(attempt <= 3, "{what}");
+                    }
+                    Action::Fail { status, .. } => {
+                        assert!(status.is_none() || !at.relayed, "two answers: {what}");
+                    }
+                    _ => {}
+                }
+                if known.insert(format!("{:?} {now:?} {}", next.ex, next.sends)) {
+                    open.push(next);
+                }
+            }
+        }
+        known.len()
+    }
+
+    #[test]
+    fn test_every_order_of_events() {
+        let retry = Retry::default()
+            .attempts(3)
+            .on_status(&[503])
+            .backoff(core::time::Duration::from_millis(1));
+        for total in [None, Some(core::time::Duration::from_secs(20))] {
+            let mut times = Timeouts::default();
+            if let Some(t) = total {
+                times = times.total(t);
+            }
+            let pool = pool(
+                Pool::new(["10.0.0.1:80", "10.0.0.2:80"])
+                    .retry(retry.clone())
+                    .timeouts(times),
+            );
+            for (method, held) in [("GET", true), ("GET", false), ("POST", true), ("PUT", true)] {
+                let states = walk(method.as_bytes(), held, &pool);
+                assert!(states > 20, "{method} {held}: {states}");
+            }
+        }
     }
 
     #[test]

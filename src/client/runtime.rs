@@ -611,7 +611,9 @@ impl Shared {
             return Drained::Unknown(DrainUnknown::NoSuchEndpoint);
         };
         match rt.pools[*p].balancer.drained(*id) {
-            Some((0, 0)) => Drained::Empty,
+            Some((0, 0)) => Drained::Empty {
+                attempts: rt.pools[*p].balancer.attempts(*id),
+            },
             Some((requests, websockets)) => Drained::Left {
                 requests,
                 websockets,

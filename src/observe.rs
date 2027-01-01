@@ -152,6 +152,105 @@ pub(crate) struct Counters {
     pub retries: AtomicU64,
     pub refused: AtomicU64,
     pub desyncs: AtomicU64,
+    pub requests: RequestCounts,
+}
+
+/// The counters behind [`Requests`].
+#[derive(Debug, Default)]
+pub(crate) struct RequestCounts {
+    pub started: AtomicU64,
+    answered: AtomicU64,
+    refused: AtomicU64,
+    failed: AtomicU64,
+    left: AtomicU64,
+    unaccounted: AtomicU64,
+}
+
+/// How a request ended, as the proxy saw it.
+#[cfg(feature = "serve")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Answered,
+    Refused,
+    Failed,
+    Left,
+    /// It went past the proxy's `head` and no further.
+    Passed,
+    /// The proxy forwarded it and did not say how that ended.
+    Missing,
+}
+
+#[cfg(feature = "serve")]
+impl RequestCounts {
+    /// Ends one request: what the proxy made of it against what serve-net
+    /// did with the connection.
+    pub(crate) fn end(&self, verdict: Verdict, end: serve_net::RequestEnd) {
+        use serve_net::RequestEnd as End;
+        let which = match (verdict, end) {
+            (_, End::ServicePanic) => &self.failed,
+            (Verdict::Missing, _) => &self.unaccounted,
+            (_, End::PeerGone) => &self.left,
+            (Verdict::Answered, End::Replied | End::Upgraded) => &self.answered,
+            (Verdict::Refused, End::Replied | End::Refused(_)) => &self.refused,
+            (Verdict::Failed, End::Replied | End::Refused(_))
+            | (Verdict::Answered, End::Refused(_)) => &self.failed,
+            // serve-net turned it away by itself: nothing was sent.
+            (Verdict::Passed, End::Refused(_) | End::Shed | End::Denied) => &self.refused,
+            // The reply was there, or on its way, and serve-net ended it.
+            (_, End::TimedOut | End::Denied | End::Shed | End::Drained | End::Killed)
+            | (_, End::Dropped) => &self.failed,
+            (Verdict::Left, End::Refused(_)) => &self.left,
+            _ => &self.unaccounted,
+        };
+        let _ = which.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// How the requests that reached the proxy's service ended, since it was
+/// built (0.10). Every request that is over is in exactly one of these. Not
+/// among them: what the inbound server refuses by itself before the proxy is
+/// shown the request (a malformed head, a declared length over the limit),
+/// and exchanges made with [`Proxy::forward`](crate::Proxy::forward).
+///
+/// This is the proxy's half of the story. Whether a server worked on a
+/// request it did not answer, only that server knows.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Requests {
+    /// Requests begun.
+    pub started: u64,
+    /// The whole answer went out, whatever its status; a WebSocket opened.
+    pub answered: u64,
+    /// Turned away by the proxy or the inbound server; no endpoint was asked.
+    pub refused: u64,
+    /// The client got an error from the proxy or the inbound server, or an
+    /// answer cut short with its connection closed. A request body that is
+    /// malformed or stops early counts here too.
+    pub failed: u64,
+    /// The client left before its answer was complete.
+    pub left: u64,
+    /// The proxy cannot say how it ended. Always 0, or its account has a
+    /// fault.
+    pub unaccounted: u64,
+}
+
+impl Requests {
+    /// Requests that are not over.
+    pub fn running(&self) -> u64 {
+        self.started.saturating_sub(self.over())
+    }
+
+    fn over(&self) -> u64 {
+        [
+            self.answered,
+            self.refused,
+            self.failed,
+            self.left,
+            self.unaccounted,
+        ]
+        .iter()
+        .sum()
+    }
 }
 
 impl Counters {
@@ -187,11 +286,31 @@ pub struct ProxyStats {
     pub refused: u64,
     /// Upstream responses followed by leftover bytes.
     pub desyncs: u64,
+    /// How the requests that reached the proxy's service ended (0.10).
+    pub requests: Requests,
 }
 
 impl Counters {
     pub(crate) fn snapshot(&self) -> ProxyStats {
         let r = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let q = &self.requests;
+        let e = |c: &AtomicU64| c.load(Ordering::Acquire);
+        let requests = Requests {
+            started: 0,
+            answered: e(&q.answered),
+            refused: e(&q.refused),
+            failed: e(&q.failed),
+            left: e(&q.left),
+            unaccounted: e(&q.unaccounted),
+        };
+        // `started` last, so it is never behind the endings: more endings
+        // than starts are a fault.
+        let started = e(&q.started);
+        let requests = Requests {
+            started,
+            unaccounted: requests.unaccounted + requests.over().saturating_sub(started),
+            ..requests
+        };
         ProxyStats {
             exchanges: r(&self.exchanges),
             active: r(&self.active),
@@ -200,6 +319,7 @@ impl Counters {
             retries: r(&self.retries),
             refused: r(&self.refused),
             desyncs: r(&self.desyncs),
+            requests,
         }
     }
 }

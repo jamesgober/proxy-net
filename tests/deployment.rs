@@ -10,6 +10,9 @@
 
 #![cfg(feature = "serve")]
 
+#[path = "support/account.rs"]
+mod support;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -482,6 +485,9 @@ fn test_a_deployment_keeps_serving_while_its_nodes_change() {
     assert!(total > 200, "{total}");
     let stats = h.stats();
     assert_eq!(stats.active, 0, "{stats:?}");
+    let (requests, _) = support::settled(&h, "deployment");
+    eprintln!("deployment: the account: {requests:?}");
+    assert_eq!(requests.answered, requests.started);
     assert_eq!(stats.desyncs, 0, "{stats:?}");
     assert_eq!(stats.refused, 0, "{stats:?}");
     eprintln!("deployment: {total} requests, {} retries", stats.retries);

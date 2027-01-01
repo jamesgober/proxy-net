@@ -239,10 +239,17 @@ pub struct EndpointHealth { pub addr: EndpointAddr, pub state: EndpointState, pu
                             pub ramp: u32,    // slow-start share in percent, 100 when not ramping
                             pub adaptive_limit: Option<u32>,   // 0.7: the adaptive limit, when on
                             pub failing: bool,   // 0.9.1: answers far more 5xx than the best endpoint
-                            pub unproven: bool }   // 0.10: back or added, and not five good answers yet
+                            pub unproven: bool,    // 0.10: back or added, and not five good answers yet
+                            pub attempts: Attempts }   // 0.10: how the attempts at it ended
+pub struct Attempts { pub started: u64, pub answered: u64, pub cut: u64, pub repeated: u64,   // 0.10
+                      pub lost: u64, pub unsent: u64, pub abandoned: u64, pub unaccounted: u64 }
+pub struct Requests { pub started: u64, pub answered: u64, pub refused: u64, pub failed: u64,  // 0.10
+                      pub left: u64, pub unaccounted: u64 }
+// both: pub fn running(&self) -> u64
 pub struct ProxyStats { pub exchanges: u64, pub succeeded: u64, pub failed: u64, pub retries: u64,
                         pub refused: u64, pub desyncs: u64,
-                        pub active: u64 }   // 0.8: exchanges in flight, at most Limits::max_exchanges
+                        pub active: u64,    // 0.8: exchanges in flight, at most Limits::max_exchanges
+                        pub requests: Requests }   // 0.10: how the requests ended
 ```
 
 ```rust,no_run
@@ -381,14 +388,14 @@ impl ProxyHandle {
     pub fn ready(&self) -> Readiness;
 }
 
-pub enum Drained { Empty, Left { requests: u32, websockets: u32 }, Unknown(DrainUnknown) }
+pub enum Drained { Empty { attempts: Attempts }, Left { requests: u32, websockets: u32 }, Unknown(DrainUnknown) }
 pub enum DrainUnknown { NoSuchEndpoint, NotDraining }
 pub struct Readiness { pub listening: Listening, pub pools: Vec<PoolReadiness> }
 pub enum Listening { No, Yes, Elsewhere, Stopping }
 pub struct PoolReadiness { pub name: Box<str>, pub healthy: usize }
 ```
 
-- `Empty` holds until the drain ends: nothing of this proxy runs on the endpoint, and nothing will start there. Requests from before a live change count too.
+- `Empty` holds until the drain ends: nothing of this proxy runs on the endpoint, and nothing will start there. Requests from before a live change count too. Its `attempts` say how everything sent there ended; `wait_drained` waits up to a second more when a request that left is between two attempts, until it is known whether it was sent again.
 - `Left` is what remains when `within` is over, or now for `drained`, which does not wait.
 - `Unknown` is an answer at once: the endpoint is not in the configuration, or it is not draining, so its count could rise at any moment. A `restore_endpoint` while another thread waits ends that wait with `NotDraining`. An endpoint removed while a thread waits is followed to its end; ask before you remove it, not after.
 - `restore_endpoint` makes the endpoint `Unknown` with no history. With active checks it takes traffic once it passed them, and with a slow start it ramps up. `false` when there is no such endpoint or it was not draining.

@@ -98,6 +98,7 @@ Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection
 - [ ] A Unix-socket upstream (D-088): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamRefused` and an observer event, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.
 - [x] The calls a rolling restart needs (D-093, D-100): `wait_drained(pool, endpoint, within)`, which says empty, how much is left when the time runs out, or that it cannot know; `restore_endpoint(pool, endpoint)`, which ends a drain and lets the health checks readmit the server; `ready()`, whether this proxy is fit to serve. They stand on one count per server that survives reloads and includes bridged WebSockets.
 - [x] A server that was added or came back gets only requests that can be sent again, one at a time until its first good answer (D-102).
+- [x] An account of how every request and every attempt at a server ended, and the exchange walked over every order of events (D-103). The server's own count beside it waits for serve-net.
 - [ ] The time a healthy server takes to reach its full share, measured in CI with and without a slow start, in `docs/OPERATIONS.md`.
 
 ## v0.11.0 - Beta

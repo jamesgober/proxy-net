@@ -7,6 +7,8 @@
 //! and [`Exchange`], the forwarding state machine. The upstream client and
 //! the serve-net service that drive it arrive in `0.4.0`.
 
+#[cfg(feature = "client")]
+pub(crate) mod account;
 pub(crate) mod adaptive;
 mod atomic;
 pub(crate) mod balance;

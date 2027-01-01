@@ -52,6 +52,9 @@ pub(crate) struct Load {
     /// When a pick first saw it unproven with the place free (`Tick`
     /// nanoseconds), 0 for not yet.
     unproven_since: AtomicU64,
+    /// How the attempts on it ended.
+    #[cfg(feature = "client")]
+    pub(crate) attempts: crate::core::account::AttemptCounts,
 }
 
 /// The name under which the running state keeps a count.
@@ -795,6 +798,21 @@ impl Balancer {
             m.ramp_since
                 .store(o.ramp_since.load(Ordering::Acquire), Ordering::Release);
         }
+    }
+
+    /// Begins an attempt at `id`.
+    #[cfg(feature = "client")]
+    pub(crate) fn attempt(&self, id: EndpointId) -> Option<crate::core::account::Attempt> {
+        let m = self.members.get(id.index())?;
+        Some(crate::core::account::Attempt::start(Arc::clone(&m.load)))
+    }
+
+    /// How the attempts at `id` ended.
+    #[cfg(feature = "client")]
+    pub(crate) fn attempts(&self, id: EndpointId) -> crate::core::account::Attempts {
+        self.members
+            .get(id.index())
+            .map_or_else(Default::default, |m| m.load.attempts.snapshot())
     }
 
     /// The count of endpoint `id`, for [`adopt_count`](Self::adopt_count).

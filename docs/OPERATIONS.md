@@ -40,6 +40,7 @@
 - [The WebSocket bridge](#the-websocket-bridge)
 - [Request ids](#request-ids)
 - [Forwarding headers](#forwarding-headers)
+- [What became of every request](#what-became-of-every-request)
 - [What to watch](#what-to-watch)
 - [The adaptive concurrency limit](#the-adaptive-concurrency-limit)
 - [Memory per exchange](#memory-per-exchange)
@@ -497,7 +498,9 @@ One server at a time (0.10):
 
 1. `drain_endpoint(pool, addr)`: no new requests go there.
 2. `wait_drained(pool, addr, within)`. On `Empty` nothing of this proxy runs
-   there any more, and nothing will start until step 4. On `Left` the time was
+   there any more, and nothing will start until step 4; its `attempts` say how
+   everything sent there ended (see
+   [What became of every request](#what-became-of-every-request)). On `Left` the time was
    up: wait again, or stop the server and lose that many requests and
    WebSockets.
 3. Replace the server and start it.
@@ -708,6 +711,48 @@ removed). Writing the head again costs about 240 ns for 6 fields.
 
 ---
 
+## What became of every request
+
+Since 0.10 every request and every attempt at a server that is over is in
+exactly one counter.
+
+`ProxyHandle::stats().requests`, for all requests the proxy was shown:
+
+| Counter | The request |
+|---|---|
+| `answered` | got the whole answer, whatever its status; or its WebSocket opened |
+| `refused` | was turned away by the proxy or the inbound server; no server was asked |
+| `failed` | got an error from the proxy, or an answer cut short with its connection closed; also an upload that is malformed or stops early |
+| `left` | its client left before the answer was complete |
+
+`EndpointHealth::attempts`, per server, and in `Drained::Empty` when a server
+has emptied:
+
+| Counter | The attempt |
+|---|---|
+| `answered` | was answered in full, or with a status for which the request went elsewhere |
+| `cut` | was answered in part: the server broke off, or a limit of the proxy was reached |
+| `repeated` | was sent, not answered, and sent again |
+| `lost` | was sent, not answered, and not sent again |
+| `unsent` | sent nothing: no connection, or the request could not be written |
+| `abandoned` | was given up: the client left, or the inbound server ended the request |
+
+What to know:
+
+- After a restart, look at `lost` and `cut` of the server that emptied. Both 0
+  means that no request was harmed by it as far as the proxy can tell.
+- This is the proxy's half. Whether the server worked on a `lost` request only
+  the server knows: it may have stored an order and failed to say so.
+- `started` minus all the others is what runs now (`running()`).
+- `unaccounted` is for an ending the proxy cannot name. It is always 0; any
+  other value is a fault in the proxy, and worth a report.
+- A worker that waits for a server does not see that its client left. Such a
+  request ends with the server's answer or the time limit.
+- The counters start at 0 with the process and run across live changes. An
+  endpoint that was removed and added back starts again at 0, unless
+  something still ran on it.
+- The cost is a few additions in memory per request.
+
 ## What to watch
 
 **Counters.** `ProxyHandle::stats()` returns `ProxyStats`; the counters run
@@ -721,6 +766,7 @@ across reloads.
 | `retries` | retries granted | close to the budget means a pool is failing |
 | `refused` | requests refused before forwarding (404, 421, 400, 405, 508) | a rise can be a misrouted client, a stale route, or probing |
 | `desyncs` | upstreams that left bytes after a complete response | any at all: see [Troubleshooting](#troubleshooting) |
+| `requests` | how the requests ended (0.10) | see [What became of every request](#what-became-of-every-request) |
 
 **Health.** `ProxyHandle::health()` returns a `HealthSnapshot`: per pool, per
 endpoint, its `state` (`Unknown`, `Healthy`, `Unhealthy`, `Ejected`,
