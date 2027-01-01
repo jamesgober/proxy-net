@@ -561,8 +561,8 @@ fn test_tier1_proxy_function() {
 
 #[test]
 fn test_a_request_pipelined_behind_a_reply_that_fills_the_relay_buffer() {
-    // The reply's last part is then empty. The request behind it waited for
-    // the client to send more, before serve-net 0.12.8.
+    // The reply's last part is then empty, and the request behind it is
+    // answered without the client sending more.
     const RELAY: usize = 16 * 1024;
     let server = serve_net::http("127.0.0.1:0", |_req, reply| {
         let _ = reply.text(200, &"x".repeat(RELAY));

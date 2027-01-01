@@ -1,6 +1,8 @@
 //! The proxy's service on a serve-net server of the program's own that also
-//! speaks HTTP/2: several requests on one connection, their pieces taking
-//! turns, each forwarded whole and once.
+//! speaks HTTP/2, which the proxy does not support. It refuses a connection
+//! whose TLS handshake chose `h2`. Cleartext HTTP/2 looks like HTTP/1.1 to a
+//! service, so there requests whose pieces take turns on one connection must
+//! still never mix.
 
 #![cfg(feature = "serve")]
 
@@ -10,11 +12,16 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use proxy_net::core::{ErrorClass, RefusalKind};
+use proxy_net::serve_net::net_io::{
+    ConnectionInfo, TlsAcceptor, TlsCloseKind, TlsError, TlsEvent, TlsFailure, TlsInfo,
+    TlsProgress, TlsSession,
+};
 use proxy_net::serve_net::{
     self, EngineChoice, Ingress, ListenerSpec, Profile, ProfileId, ProxySource, Server,
     TrustedProxies, Workers,
 };
-use proxy_net::{Pool, Proxy, ProxyBuilder};
+use proxy_net::{Observer, Pool, Proxy, ProxyBuilder};
 
 /// Each answer's filler, more than the proxy relays in one piece.
 const FILLER: usize = 300_000;
@@ -40,13 +47,29 @@ fn upstream() -> (serve_net::Running, SocketAddr, Seen) {
     (server, addr, seen)
 }
 
-/// The proxy's service behind a listener that takes cleartext HTTP/2 from a
-/// trusted front end.
-fn front(upstream: SocketAddr) -> (Proxy, serve_net::Running, SocketAddr) {
+/// Every request the proxy refused.
+#[derive(Clone, Default)]
+struct Refused(Arc<Mutex<Vec<ErrorClass>>>);
+
+impl Observer for Refused {
+    fn refused(&self, class: ErrorClass) {
+        self.0.lock().expect("log").push(class);
+    }
+}
+
+fn proxy_to(upstream: SocketAddr) -> (Proxy, Refused) {
+    let refused = Refused::default();
     let proxy = ProxyBuilder::new()
         .pool("app", Pool::new([upstream.to_string()]))
+        .observer(refused.clone())
         .build()
         .expect("build");
+    (proxy, refused)
+}
+
+/// The proxy's service behind a listener that takes cleartext HTTP/2 from a
+/// trusted front end.
+fn front(proxy: &Proxy) -> (serve_net::Running, SocketAddr) {
     let server = Server::builder()
         .listener(
             ListenerSpec::tcp("edge", "127.0.0.1:0").ingress(Ingress::Proxy(
@@ -58,7 +81,7 @@ fn front(upstream: SocketAddr) -> (Proxy, serve_net::Running, SocketAddr) {
         .serve(proxy.service())
         .expect("serve");
     let addr = server.local_addr().expect("addr");
-    (proxy, server, addr)
+    (server, addr)
 }
 
 const DATA: u8 = 0;
@@ -179,7 +202,8 @@ impl Client {
 #[test]
 fn test_requests_sharing_a_connection_are_each_forwarded_whole_and_once() {
     let (_up, up, seen) = upstream();
-    let (_proxy, _server, addr) = front(up);
+    let (proxy, _) = proxy_to(up);
+    let (_server, addr) = front(&proxy);
     let mut c = Client::connect(addr);
     c.send(&head(1, "POST", "/a"));
     c.send(&head(3, "POST", "/b"));
@@ -205,19 +229,113 @@ fn test_requests_sharing_a_connection_are_each_forwarded_whole_and_once() {
 }
 
 #[test]
-fn test_a_body_the_head_did_not_announce_is_refused_where_none_is_allowed() {
+fn test_a_body_without_a_length_is_refused_where_none_is_allowed() {
     let (_up, up, seen) = upstream();
-    let (_proxy, _server, addr) = front(up);
+    let (proxy, refused) = proxy_to(up);
+    let (_server, addr) = front(&proxy);
     let mut c = Client::connect(addr);
     c.send(&head(1, "GET", "/a"));
     c.send(&frame(DATA, END_STREAM, 1, b"smuggled"));
     c.finish(&[1]);
-    assert!(c.body(1).contains("does not take a body"), "{}", c.body(1));
+    let body = ErrorClass::Refused(RefusalKind::BodyNotAllowed);
+    assert_eq!(*refused.0.lock().expect("log"), [body]);
     assert!(seen.lock().expect("log").is_empty());
 
-    // Without a body the same request passes.
-    c.send(&head(3, "GET", "/a"));
-    c.send(&frame(DATA, END_STREAM, 3, b""));
-    c.finish(&[3]);
-    assert!(c.body(3).starts_with("GET /a \n"));
+    // A request that ends with its head passes.
+    let mut c = Client::connect(addr);
+    let mut whole = head(1, "GET", "/a");
+    whole[4] |= END_STREAM;
+    c.send(&whole);
+    c.finish(&[1]);
+    assert!(c.body(1).starts_with("GET /a \n"));
+}
+
+/// A stand-in for TLS: the bytes pass as they are, and the handshake says
+/// the client chose `h2`.
+struct ChoseH2;
+
+#[derive(Default)]
+struct Plain {
+    started: bool,
+}
+
+impl TlsAcceptor for ChoseH2 {
+    type Session = Plain;
+    fn session(&self, _info: &ConnectionInfo) -> Result<Plain, TlsError> {
+        Ok(Plain::default())
+    }
+}
+
+impl TlsSession for Plain {
+    fn step<'i>(
+        &mut self,
+        input: &'i mut [u8],
+        _output: &mut [u8],
+    ) -> Result<TlsProgress<'i>, TlsError> {
+        let (consumed, event) = if input.is_empty() {
+            (0, TlsEvent::NeedInput)
+        } else if !self.started {
+            self.started = true;
+            (0, TlsEvent::HandshakeComplete)
+        } else {
+            (input.len(), TlsEvent::Data(input))
+        };
+        Ok(TlsProgress {
+            consumed,
+            written: 0,
+            event,
+        })
+    }
+
+    fn encrypt(&mut self, plaintext: &[u8], output: &mut [u8]) -> Result<usize, TlsError> {
+        let room = output.get_mut(..plaintext.len());
+        room.ok_or(TlsError::new(TlsFailure::OutputFull, 1, None))?
+            .copy_from_slice(plaintext);
+        Ok(plaintext.len())
+    }
+
+    fn close(&mut self, _output: &mut [u8]) -> Result<usize, TlsError> {
+        Ok(0)
+    }
+
+    fn on_transport_closed(&mut self) -> TlsCloseKind {
+        TlsCloseKind::Clean
+    }
+
+    fn info(&self) -> Option<TlsInfo> {
+        self.started
+            .then(|| TlsInfo::new(None, Some(b"h2"), 0x0304, 0x1301))
+            .flatten()
+    }
+
+    fn input_capacity_required(&self) -> usize {
+        1
+    }
+}
+
+#[test]
+fn test_http2_chosen_in_the_handshake_is_refused() {
+    let (_up, up, seen) = upstream();
+    let (proxy, refused) = proxy_to(up);
+    let server = Server::builder()
+        .listener(ListenerSpec::tcp("secure", "127.0.0.1:0").ingress(Ingress::DirectTls))
+        .profile(Profile::new(ProfileId(0)).engine(EngineChoice::Http1OrH2ByAlpn))
+        .tls(ChoseH2)
+        .workers(Workers::blocking(16))
+        .serve(proxy.service())
+        .expect("serve");
+    let mut c = Client::connect(server.local_addr().expect("addr"));
+    // Two requests at once, their pieces taking turns.
+    let mut both = head(1, "POST", "/a");
+    both.extend(head(3, "POST", "/b"));
+    both.extend(frame(DATA, 0, 1, b"one-"));
+    both.extend(frame(DATA, 0, 3, b"three-"));
+    both.extend(frame(DATA, END_STREAM, 1, b"ONE"));
+    both.extend(frame(DATA, END_STREAM, 3, b"THREE"));
+    c.send(&both);
+    c.finish(&[1, 3]);
+
+    let http2 = ErrorClass::Refused(RefusalKind::Protocol);
+    assert_eq!(*refused.0.lock().expect("log"), [http2, http2]);
+    assert!(seen.lock().expect("log").is_empty());
 }

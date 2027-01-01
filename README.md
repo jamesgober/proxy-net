@@ -101,7 +101,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-proxy-net = "0.8"
+proxy-net = "0.9"
 ```
 
 Without the standard library (the configuration types and the core only):
@@ -221,7 +221,7 @@ assert_eq!(err.to_string(), "pool \"db\" endpoint 0: the port is missing (write 
 
 ## **Status: Feature complete**
 
-**Current Version:** `0.8.0`. The public API is written in [`docs/API.md`](./docs/API.md), with the version each part ships in. Every feature planned for 1.0 is in: forwarding, TLS and the PROXY protocol to upstreams, the WebSocket bridge (`wss` included), live reload, draining, discovery, slow start, and request ids. The request path is measured against nginx, HAProxy, and Envoy in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). Every threat in the threat model has an attack test, listed in [`docs/SECURITY.md`](./docs/SECURITY.md) with the 24-hour fuzz and soak results. What remains is time in service.
+**Current Version:** `0.9.0`. The public API is written in [`docs/API.md`](./docs/API.md), with the version each part ships in. Every feature planned for 1.0 is in: forwarding, TLS and the PROXY protocol to upstreams, the WebSocket bridge (`wss` included), live reload, draining, discovery, slow start, and request ids. The request path is measured against nginx, HAProxy, and Envoy in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). Every threat in the threat model has an attack test, listed in [`docs/SECURITY.md`](./docs/SECURITY.md) with the 24-hour fuzz and soak results. What remains is time in service.
 
 **Target:** `1.0.0`, after the roadmap in [`dev/ROADMAP.md`](./dev/ROADMAP.md).
 
@@ -241,7 +241,8 @@ assert_eq!(err.to_string(), "pool \"db\" endpoint 0: the port is missing (write 
 - **Hardening** - an attack test for every threat, chains and failover across several proxies, the upstream bytes checked against a second parser, 24-hour fuzzing and soaks, and the memory an exchange holds.
 
 **What's planned**:
-- `0.8.0`: a gateway deployment using proxy-net end to end, and the operations and platform guides.
+- `0.10.0`: an upstream behind a Unix socket, with a check of the user it runs as.
+- `0.11.0`: the API frozen, a 72-hour soak, and an outside review.
 
 **Performance targets** for 1.0.0, measured in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md):
 - **Route match** under 50 ns for 32 routes, with no allocation: 39 ns, none.

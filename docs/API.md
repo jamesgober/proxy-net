@@ -15,7 +15,7 @@
 <br>
 
 > Every public item of `proxy-net`: what it does, its parameters, its errors,
-> and examples. **Version `0.8.0`.** This file is the API
+> and examples. **Version `0.9.0`.** This file is the API
 > contract: items marked *shipped* are in this build; items marked with a
 > later version are the locked shape of what comes next, and their names and
 > signatures change only with a migration note.
@@ -118,7 +118,8 @@ proxy-net receives requests that serve-net has already admitted, picks an upstre
 | 0.6.0 | `wss` upstreams through the bridge, `Inbound` and `Proxy::serve_with`, buffers reused across exchanges (*shipped*) |
 | 0.7.0 | hardening: `Inbound::read_buffer`, the experimental `PoolLimits::adaptive_concurrency`, `EndpointHealth::adaptive_limit` (*shipped*) |
 | 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len`, `HealthCheck::header`; a kept connection closed before answering is retried (*shipped*) |
-| 0.9.0 | serve-net 0.12, tls-net 0.13; late health checks left out (`Observer::health_check_discarded`); the proxy's service over HTTP/2 on a server of your own |
+| 0.9.0 | serve-net 0.12, tls-net 0.13; late health checks left out (`Observer::health_check_discarded`); `RefusalKind::Protocol`: HTTP/2 is not supported on a server of your own (*shipped*) |
+| 0.10.0 | an upstream behind a Unix socket, with a check of the user it runs as |
 
 ### Features
 
@@ -1464,6 +1465,7 @@ assert_eq!(
 | `Refused(Method)` | 405 | no | no |
 | `Refused(NoRoute / UnknownHost)` | 404 | no | no |
 | `Refused(AmbiguousPath / BodyNotAllowed / InvalidField)` | 400 | no | no |
+| `Refused(Protocol)` (0.9) | 501 | no | no |
 | `ClientGone` | none | no | no |
 
 `Outcome::from(class)` gives `Failure` or `Neutral` for `HealthTable::record`; a response is `Success`. `ForwardError` carries the class, the endpoint of the last attempt, and the attempt number; its `Display` never names an address.

@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.8.0`; what changed in 0.8 is marked (0.8). Every default and cost here comes from
+> status means. Version `0.9.0`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.
@@ -126,11 +126,26 @@ limit to `Limits::max_request_body`, and mount the proxy's service.
 |---|---|---|
 | `workers` | 256 | blocking workers: the most client connections open at once. Each costs a thread and its stack |
 | `max_per_source` | 16 | connections open at once from one IPv4 address or IPv6 /64; connections above it are closed as they arrive. Useful up to the connection cap; above the workers themselves the server refuses to start (`ProxyError::Serve`) |
-| `max_connections` | serve-net's: three quarters of the workers (192 of 256; 224 before 0.9) | the most client connections open at once, below what the workers allow |
+| `max_connections` | three quarters of the workers (192 of 256; 224 before 0.9) | the most client connections served at once; a client past it gets a 503. Setting it to `n` also sets the threads: `n` and a third more, at least 16 more |
 | `read_buffer` | 16 KiB | what each client connection reads into: a power of two from 1 KiB to 64 KiB. 4 KiB brings an active exchange from 27.3 KiB of heap to 15.3 KiB and takes a 1 MiB upload from about 1.1 GB/s to 500 MiB/s per connection (D-067) |
 
 A zero setting, or a read buffer outside its range, is refused with
 `ProxyError::Inbound`, which names the setting.
+
+### Why 192 of 256
+
+A worker serves one client, and the clients past the cap need workers too, to
+be told 503. At nine workers in ten busy, serve-net closes every connection
+after its reply to free some. With a cap of 224, a full house and a few
+refusals passed that mark: clients already being served were closed and came
+back as new ones. serve-net measured both caps at ten times the load it could
+serve (8 CPUs, a 2 ms service): at 224 the served clients' p99 was 3.8 to
+23.5 ms, and 3% to 4% of connection attempts were reset; at 192 it was 2.4 to
+2.5 ms, against 2.3 ms with no overload, and no served client was closed. A
+proxy meets the same flood, so proxy-net keeps the default.
+
+For more clients, raise `workers` (the cap stays at three quarters) or set
+`max_connections`. The price is a thread and its stack for each.
 
 ### Behind a load balancer
 
@@ -409,6 +424,14 @@ itself, and `Running` hands out no drain handle, so to stop on `SIGTERM`, have
 the thread that holds the `Running` call `drain` when your signal handling
 says so. A serve-net server of your own (with `Proxy::service()` mounted) has
 `DrainHandle` for draining from another thread.
+
+**Open WebSockets hold a stop until its deadline.** From 0.9 a client's
+WebSocket gets a close frame and until the end of `within` to answer it
+(250 ms before). Most clients answer at once. One that does not, such as a
+laptop that went to sleep, keeps the whole stop waiting until `within` is
+over. If you restart often and carry WebSockets, choose `within` as the
+longest stop you accept, a few seconds for example, and remember that it also
+bounds the ordinary requests still in flight.
 
 Restarts without a dropped connection need the listening socket kept open
 across the restart: serve-net's `ListenerSpec::inherited` (systemd socket
@@ -716,6 +739,7 @@ answering.
 | 404 | `Refused(NoRoute / UnknownHost)` | no route serves the host (421 with `UnknownHost::Misdirected`), or a route serves the host but not the path or method |
 | 405 | `Refused(Method)` | `CONNECT` (never forwarded), `TRACE` on a route that does not list it, or, on a WebSocket route, an upgrade that is not a WebSocket `GET` |
 | 413 | `Limit(RequestBody)` | the body is over `max_request_body` |
+| 501 | `Refused(Protocol)` | the request came over HTTP/2, which is not supported (0.9); only on a serve-net server of your own that offers it |
 | 502 | `Connect`, `Tls` | the upstream could not be reached, or its certificate did not verify |
 | 502 | `UpstreamReset`, `UpstreamProtocol` | the upstream closed early or answered with something that did not parse strictly, ambiguous framing included |
 | 502 | `UpstreamStatus` | the upstream answered a status in `Retry::on_status` and the retries ran out |

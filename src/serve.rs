@@ -109,9 +109,8 @@ impl Proxy {
     /// of your own. It needs blocking workers (`Workers::blocking`) and a
     /// body limit at least `Limits::max_request_body`; see [`Proxy::serve`].
     ///
-    /// Over HTTP/2 (serve-net's `h2` feature) the requests of one connection
-    /// share its worker and are forwarded in turn: one that waits for its
-    /// upstream holds up the others.
+    /// HTTP/2 is not supported there: give the listener an HTTP/1.1 profile
+    /// (`EngineChoice::Http1`), and offer only `http/1.1` in ALPN.
     pub fn service(&self) -> ProxyService {
         ProxyService {
             shared: Arc::clone(&self.shared),
@@ -376,9 +375,8 @@ impl Current {
 
 thread_local! {
     /// The exchanges of the connection this worker serves. Over HTTP/1.1
-    /// there is one at a time; over HTTP/2 (a serve-net server of the
-    /// program's own) the calls of several streams take turns, and each must
-    /// find its own exchange.
+    /// there is one at a time. Keyed by request, so that one exchange never
+    /// takes the bytes of another whatever order the calls come in.
     static CURRENT: RefCell<Vec<Current>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -585,6 +583,9 @@ fn cookie(field: Option<&[u8]>, name: &str) -> Option<Vec<u8>> {
 impl HttpService for ProxyService {
     fn head(&self, head: &HttpHead<'_>, env: &mut Envelope) -> HeadAction {
         let rt = self.shared.runtime();
+        if env.tls().is_some_and(|t| t.alpn() == Some(&b"h2"[..])) {
+            return self.refuse(&rt, ErrorClass::Refused(RefusalKind::Protocol));
+        }
         let config = &rt.config;
         let method = head.method_str().as_bytes();
         let route = match config
@@ -632,31 +633,6 @@ impl HttpService for ProxyService {
                 Err(f) => return ProxyService::answer(f, reply),
             };
             let mut parts = self.parts(&rt, request.head(), pool);
-            // Over HTTP/2 a body needs no `Content-Length`, so the head may
-            // not have announced this one: the check for a body where none
-            // is allowed runs now, and the upstream gets it chunked.
-            if matches!(parts.body, BodyFacts::None) && !(last && piece.is_empty()) {
-                let head = request.head();
-                let checked = rt.config.routes().get(route).map_or(Ok(()), |r| {
-                    check_request(
-                        head.method_str().as_bytes(),
-                        head.path().as_bytes(),
-                        true,
-                        r,
-                    )
-                });
-                if let Err(class) = checked {
-                    Counters::add(&rt.counters.refused);
-                    rt.observer.refused(class);
-                    let failure = Failure {
-                        class,
-                        status: class.status().or(Some(400)),
-                    };
-                    spare::give_list(core::mem::take(&mut parts.fields));
-                    return ProxyService::answer(failure, reply);
-                }
-                parts.body = BodyFacts::Chunked;
-            }
             // A place under `Limits::max_exchanges`, given back when
             // `Current` drops (the exchange ended, or `done` cleared it).
             let counters = Arc::clone(&self.shared.counters);
