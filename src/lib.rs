@@ -109,7 +109,10 @@ pub use upstream::{Cidr, ProxyProtocol, UpstreamRoots, UpstreamTls};
 #[cfg(feature = "client")]
 pub use observe::{Finished, NoObserver, Observer, ProxyStats};
 #[cfg(feature = "client")]
-pub use proxy::{EndpointHealth, HealthSnapshot, PoolHealth, Proxy, ProxyError, ProxyHandle};
+pub use proxy::{
+    DrainUnknown, Drained, EndpointHealth, HealthSnapshot, Listening, PoolHealth, PoolReadiness,
+    Proxy, ProxyError, ProxyHandle, Readiness,
+};
 #[cfg(feature = "serve")]
 pub use serve::{Inbound, ProxyService, Running, proxy};
 /// The serve-net proxy-net is built on, for its types ([`Inbound::ingress`],

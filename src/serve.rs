@@ -22,8 +22,7 @@ use crate::core::{
 };
 use crate::observe::Counters;
 use crate::pool::{HashKey, Pool};
-use crate::proxy::ProxyError;
-use crate::proxy::{Proxy, ProxyHandle};
+use crate::proxy::{Listening, Proxy, ProxyError, ProxyHandle};
 
 /// The most reply fields serve-net writes; a response with more is
 /// answered 502 rather than sent incomplete.
@@ -90,6 +89,7 @@ impl Running {
     /// then stops.
     pub fn drain(self, within: Duration) -> serve_net::DrainReport {
         let Running { server, proxy } = self;
+        proxy.shared.set_listening(Listening::Stopping);
         let report = server.drain(within);
         drop(proxy);
         report
@@ -112,6 +112,11 @@ impl Proxy {
     /// HTTP/2 is not supported there: give the listener an HTTP/1.1 profile
     /// (`EngineChoice::Http1`), and offer only `http/1.1` in ALPN.
     pub fn service(&self) -> ProxyService {
+        self.shared.set_listening(Listening::Elsewhere);
+        self.mounted()
+    }
+
+    fn mounted(&self) -> ProxyService {
         ProxyService {
             shared: Arc::clone(&self.shared),
             #[cfg(feature = "ws")]
@@ -184,13 +189,14 @@ impl Proxy {
             .workers(Workers::blocking(inbound.workers))
             .limits(limits)
             .transport_limits(transport)
-            .serve(self.service())
+            .serve(self.mounted())
             .map_err(ProxyError::Serve)?;
         // The address PROXY headers and `by=` name (serve-net does not hand
         // the local address to services).
         if let Some(addr) = server.local_addr() {
             self.shared.set_listener(addr);
         }
+        self.shared.set_listening(Listening::Yes);
         Ok(Running {
             server,
             proxy: self,
@@ -730,7 +736,15 @@ impl HttpService for ProxyService {
         })
     }
 
-    fn done(&self, env: &Envelope, _finished: &serve_net::Finished) {
+    fn done(&self, env: &Envelope, finished: &serve_net::Finished) {
+        // An upgrade that got no 101 (refused on the way, or the client left)
+        // is never opened, so nothing else ends its upstream side.
+        #[cfg(feature = "ws")]
+        if finished.end != serve_net::RequestEnd::Upgraded {
+            self.bridges.forget(env.connection());
+        }
+        #[cfg(not(feature = "ws"))]
+        let _ = finished;
         CURRENT.with(|cell| forget(&mut cell.borrow_mut(), env));
     }
 

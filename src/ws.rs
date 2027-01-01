@@ -20,6 +20,7 @@ use ws_net::{ClientHandshake, Connection, Event, HeadReader};
 
 use crate::client::forward::prelude;
 use crate::client::runtime::Runtime;
+use crate::core::balance::WebSocketHold;
 use crate::core::{ErrorClass, FieldList, ForwardFacts, Outcome, request_fields};
 use crate::endpoint::EndpointAddr;
 
@@ -108,7 +109,9 @@ struct Pending {
     conn: Connection,
     idle: Duration,
     write_idle: Duration,
-    since: Instant,
+    /// The endpoint's count of open WebSockets holds this one. Last, so the
+    /// socket closes before the count goes down.
+    hold: WebSocketHold,
 }
 
 /// A bridged connection in both directions.
@@ -121,6 +124,8 @@ struct Live {
     write_idle: Duration,
     closed: AtomicBool,
     code: AtomicU32,
+    /// Declared after `out`, so the socket closes before the count goes down.
+    _hold: WebSocketHold,
 }
 
 /// Open bridges, by the client connection.
@@ -137,6 +142,13 @@ impl Bridges {
 
     fn lock_live(&self) -> std::sync::MutexGuard<'_, HashMap<ConnectionId, Arc<Live>>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The client's connection will not become a WebSocket after all: closes
+    /// the one opened to the upstream for it.
+    pub(crate) fn forget(&self, connection: ConnectionId) {
+        let gone = self.lock_pending().remove(&connection);
+        drop(gone);
     }
 }
 
@@ -240,7 +252,13 @@ pub(crate) fn open(
         // Refused when the configuration was built; never in the clear.
         return Err(ErrorClass::Tls);
     }
-    let id = prt.balancer.pick(None, &[]).ok_or(ErrorClass::NoEndpoint)?;
+    let (id, hold) = loop {
+        let id = prt.balancer.pick(None, &[]).ok_or(ErrorClass::NoEndpoint)?;
+        // Lost against a drain: pick again.
+        if let Some(hold) = prt.balancer.hold_websocket(id) {
+            break (id, hold);
+        }
+    };
     let endpoint = cfg
         .endpoints()
         .get(id.index())
@@ -348,12 +366,12 @@ pub(crate) fn open(
         let _ = bridges.lock_pending().insert(
             connection,
             Pending {
+                hold,
                 read: stream,
                 wire,
                 conn,
                 idle: timeouts.tunnel_idle_value(),
                 write_idle: timeouts.write_idle_value(),
-                since: Instant::now(),
             },
         );
         Ok(protocol)
@@ -365,11 +383,6 @@ pub(crate) fn open(
     if let Some(t) = prt.health.record(id, outcome, rt.tick()) {
         rt.changed(pool, t);
     }
-    // Pending entries the client never took (an admission refused the 101)
-    // go after a minute.
-    bridges
-        .lock_pending()
-        .retain(|_, p| p.since.elapsed() < Duration::from_secs(60));
     result
 }
 
@@ -402,8 +415,9 @@ fn flush(conn: &mut Connection, wire: &mut Wire) -> Flushed {
 }
 
 /// Upstream to client: reads the upstream, re-frames each message for the
-/// client through serve-net's sender, until either side closes.
-fn pump(mut read: TcpStream, live: Arc<Live>, sender: WsSender, idle: Duration) {
+/// client through serve-net's sender, until either side closes. `live` comes
+/// before `read`, so the socket is closed before the count goes down.
+fn pump(live: Arc<Live>, mut read: TcpStream, sender: WsSender, idle: Duration) {
     let _ = read.set_read_timeout(Some(idle));
     let mut buf = vec![0u8; 16 * 1024];
     loop {
@@ -496,6 +510,7 @@ impl WebSocketService for BridgeService {
             write_idle: p.write_idle,
             closed: AtomicBool::new(false),
             code: AtomicU32::new(1001),
+            _hold: p.hold,
         });
         let _ = self
             .bridges
@@ -506,7 +521,7 @@ impl WebSocketService for BridgeService {
         let read = p.read;
         let spawned = std::thread::Builder::new()
             .name("proxy-net-ws".into())
-            .spawn(move || pump(read, live, sender, idle));
+            .spawn(move || pump(live, read, sender, idle));
         if spawned.is_err() {
             let _ = conn.close(1011, "no thread for the bridge");
         }

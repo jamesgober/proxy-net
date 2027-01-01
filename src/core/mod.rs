@@ -9,7 +9,7 @@
 
 pub(crate) mod adaptive;
 mod atomic;
-mod balance;
+pub(crate) mod balance;
 mod budget;
 mod class;
 mod exchange;

@@ -5,7 +5,7 @@ use std::boxed::Box;
 use std::net::SocketAddr;
 use std::string::String;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Instant;
 use std::vec::Vec;
 
@@ -13,11 +13,13 @@ use super::connector::Connector;
 use super::pool::EndpointConns;
 use crate::config::{Config, ProxyBuilder};
 use crate::core::adaptive::GradientLimit;
+use crate::core::balance::LoadCount;
 use crate::core::{
     Balancer, EndpointId, EndpointState, HealthTable, RetryBudget, Tick, Transition,
 };
 use crate::endpoint::EndpointAddr;
 use crate::observe::{Counters, Observer};
+use crate::proxy::{DrainUnknown, Drained, Listening};
 
 /// One pool's running state.
 pub(crate) struct PoolRuntime {
@@ -54,9 +56,19 @@ pub(crate) struct Runtime {
     pub counters: Arc<Counters>,
     pub routes: Box<[RouteSizes]>,
     pub listener: Option<SocketAddr>,
+    /// The counts of endpoints that changes removed, while something still
+    /// runs on them: one that is added back continues its count.
+    removed: Vec<Removed>,
     /// Counts reloads, so a request matched under one configuration is
     /// matched again under the next.
     pub generation: u32,
+}
+
+/// The count of an endpoint a change removed.
+struct Removed {
+    pool: Box<str>,
+    addr: EndpointAddr,
+    count: Weak<LoadCount>,
 }
 
 /// A pool's TLS connector, when it has TLS settings.
@@ -141,6 +153,7 @@ impl Runtime {
         listener: Option<SocketAddr>,
     ) -> Result<Runtime, crate::ConfigError> {
         let mut pools = Vec::with_capacity(config.pools().len());
+        let removed = previous.map_or_else(Vec::new, |r| r.removed_by(&config));
         let origin = previous.map_or_else(Instant::now, |r| r.origin);
         let now = Tick(
             u64::try_from(Instant::now().saturating_duration_since(origin).as_nanos())
@@ -197,6 +210,15 @@ impl Runtime {
                 });
                 // An endpoint a live change adds to a running pool ramps up
                 // like one that comes back.
+                if carried.is_none() {
+                    if let Some(r) = previous
+                        .iter()
+                        .flat_map(|r| &r.removed)
+                        .find(|r| *r.pool == *p.name() && r.addr == *e.addr())
+                    {
+                        balancer.adopt_count(EndpointId(j as u16), &r.count);
+                    }
+                }
                 if carried.is_none() && old.is_some() && !p.slow_start().is_zero() {
                     balancer.start_ramp(EndpointId(j as u16), now);
                 }
@@ -243,8 +265,54 @@ impl Runtime {
             counters,
             routes,
             listener,
+            removed,
             generation: previous.map_or(1, |r| r.generation.wrapping_add(1).max(1)),
         })
+    }
+
+    /// The counts to remember when `next` takes over: of the endpoints it does
+    /// not have, those that something still holds.
+    fn removed_by(&self, next: &Config) -> Vec<Removed> {
+        let gone = |pool: &str, addr: &EndpointAddr| {
+            !next
+                .pool(pool)
+                .is_some_and(|p| p.endpoints().iter().any(|e| e.addr() == addr))
+        };
+        let mut kept = Vec::new();
+        for (cfg, p) in self.config.pools().iter().zip(self.pools.iter()) {
+            for (i, e) in cfg.endpoints().iter().enumerate() {
+                if let (true, Some(count)) = (
+                    gone(cfg.name(), e.addr()),
+                    p.balancer.count_of(EndpointId(i as u16)),
+                ) {
+                    kept.push(Removed {
+                        pool: cfg.name().into(),
+                        addr: e.addr().clone(),
+                        count,
+                    });
+                }
+            }
+        }
+        for r in &self.removed {
+            if r.count.strong_count() > 0 && gone(&r.pool, &r.addr) {
+                kept.push(Removed {
+                    pool: r.pool.clone(),
+                    addr: r.addr.clone(),
+                    count: Weak::clone(&r.count),
+                });
+            }
+        }
+        kept
+    }
+
+    /// Where endpoint `addr` of `pool` is in this configuration.
+    fn find(&self, pool: &str, addr: &EndpointAddr) -> Option<(usize, EndpointId)> {
+        let p = self.config.pools().iter().position(|p| p.name() == pool)?;
+        let i = self.config.pools()[p]
+            .endpoints()
+            .iter()
+            .position(|e| e.addr() == addr)?;
+        Some((p, EndpointId(i as u16)))
     }
 
     /// Gives the connections and limits carried over from the runtime before
@@ -295,7 +363,8 @@ impl Runtime {
             && matches!(
                 t.from,
                 EndpointState::Ejected { .. } | EndpointState::Unhealthy
-            );
+            )
+            || t.from == EndpointState::Draining;
         if back && !cfg.slow_start().is_zero() {
             rt.balancer.start_ramp(t.endpoint, self.tick());
         }
@@ -352,6 +421,7 @@ pub(crate) struct Shared {
     changes: Mutex<()>,
     drained: Mutex<Vec<(Box<str>, EndpointAddr)>>,
     pub listener: OnceLock<SocketAddr>,
+    listening: Mutex<Listening>,
     pub counters: Arc<Counters>,
     pub observer: Arc<dyn Observer>,
     pub connector: Option<Arc<dyn Connector>>,
@@ -382,6 +452,7 @@ impl Shared {
             changes: Mutex::new(()),
             drained: Mutex::new(Vec::new()),
             listener: OnceLock::new(),
+            listening: Mutex::new(Listening::No),
             observer,
             connector,
             ids: AtomicU64::new(0),
@@ -493,6 +564,71 @@ impl Shared {
         true
     }
 
+    /// Ends a drain. `false` when there is no such endpoint or it was not
+    /// draining.
+    pub(crate) fn restore(&self, pool: &str, addr: &EndpointAddr) -> bool {
+        let held = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let rt = self.runtime();
+        let Some((p, id)) = rt.find(pool, addr) else {
+            return false;
+        };
+        let Some(t) = rt.pools[p].health.restore(id) else {
+            return false;
+        };
+        self.drained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(name, a)| !(**name == *pool && a == addr));
+        if let Some(c) = rt.pools[p].conns.get(id.index()) {
+            c.restore();
+        }
+        rt.pools[p].balancer.restore(id);
+        rt.apply(p, t);
+        drop(held);
+        rt.report(p, t);
+        true
+    }
+
+    /// What is left on an endpoint. `last` remembers where it was found, so
+    /// that one removed while a caller waits is still followed to its end.
+    pub(crate) fn drained(
+        &self,
+        pool: &str,
+        addr: &EndpointAddr,
+        last: &mut Option<(Arc<Runtime>, usize, EndpointId)>,
+    ) -> Drained {
+        let rt = self.runtime();
+        if let Some((p, id)) = rt.find(pool, addr) {
+            *last = Some((rt, p, id));
+        }
+        let Some((rt, p, id)) = last else {
+            return Drained::Unknown(DrainUnknown::NoSuchEndpoint);
+        };
+        match rt.pools[*p].balancer.drained(*id) {
+            Some((0, 0)) => Drained::Empty,
+            Some((requests, websockets)) => Drained::Left {
+                requests,
+                websockets,
+            },
+            None => Drained::Unknown(DrainUnknown::NotDraining),
+        }
+    }
+
+    pub(crate) fn listening(&self) -> Listening {
+        *self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    pub(crate) fn set_listening(&self, to: Listening) {
+        *self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = to;
+    }
+
     /// Re-applies the listener address to the current runtime (after
     /// `Proxy::serve` binds).
     #[cfg_attr(not(feature = "serve"), allow(dead_code))]
@@ -512,18 +648,15 @@ fn mark_drained(
     pool: &str,
     addr: &EndpointAddr,
 ) -> Option<Option<(usize, Transition)>> {
-    let p = rt.config.pools().iter().position(|p| p.name() == pool)?;
-    let i = rt.config.pools()[p]
-        .endpoints()
-        .iter()
-        .position(|e| e.addr() == addr)?;
-    let id = EndpointId(i as u16);
+    let (p, id) = rt.find(pool, addr)?;
+    // The gate closes before the count can be asked for.
+    rt.pools[p].balancer.drain(id);
     let began = rt.pools[p].health.drain(id).map(|t| (p, t));
     if let Some((p, t)) = began {
         rt.apply(p, t);
     }
-    if let Some(c) = rt.pools[p].conns.get(i) {
-        c.close_idle();
+    if let Some(c) = rt.pools[p].conns.get(id.index()) {
+        c.drain();
     }
     Some(began)
 }

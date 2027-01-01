@@ -4,6 +4,7 @@
 use std::boxed::Box;
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use crate::client::checker::{self, Stop};
@@ -175,6 +176,7 @@ impl Proxy {
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        self.shared.set_listening(Listening::No);
         self.stop.stop();
         if let Some(t) = self.checker.take() {
             let _ = t.join();
@@ -223,6 +225,7 @@ impl ProxyHandle {
                             state: p.health.state(id),
                             eligible: p.balancer.is_eligible(id),
                             active: p.balancer.active(id),
+                            websockets: p.balancer.websockets(id),
                             open,
                             idle,
                             latency_ns: p.balancer.latency(id),
@@ -307,6 +310,169 @@ impl ProxyHandle {
     pub fn drain_endpoint(&self, pool: &str, endpoint: &EndpointAddr) -> bool {
         self.shared.drain(pool, endpoint)
     }
+
+    /// What this proxy still has on a draining endpoint, without waiting
+    /// (0.10). [`wait_drained`](Self::wait_drained) is the same answer,
+    /// waited for.
+    pub fn drained(&self, pool: &str, endpoint: &EndpointAddr) -> Drained {
+        self.shared.drained(pool, endpoint, &mut None)
+    }
+
+    /// Waits until nothing of this proxy runs on a draining endpoint, for at
+    /// most `within` (0.10). Requests count until their connection is free
+    /// or closed, WebSockets until their socket is closed, and those that
+    /// began before a live change count as well.
+    ///
+    /// Each proxy knows only its own: with two in front of a server, wait on
+    /// both. An endpoint listed in two pools is counted in each of them.
+    ///
+    /// ```no_run
+    /// # fn replace() {}
+    /// use std::time::Duration;
+    /// use proxy_net::{Drained, Endpoint};
+    /// let running = proxy_net::proxy("127.0.0.1:8080", ["127.0.0.1:3000", "127.0.0.1:3001"])?;
+    /// let handle = running.handle();
+    /// let server = Endpoint::parse("127.0.0.1:3000")?.addr().clone();
+    /// handle.drain_endpoint("default", &server);
+    /// match handle.wait_drained("default", &server, Duration::from_secs(30)) {
+    ///     Drained::Empty => replace(),
+    ///     Drained::Left { requests, websockets, .. } => {
+    ///         println!("still {requests} requests and {websockets} WebSockets");
+    ///     }
+    ///     other => println!("cannot tell: {other:?}"),
+    /// }
+    /// handle.restore_endpoint("default", &server);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn wait_drained(&self, pool: &str, endpoint: &EndpointAddr, within: Duration) -> Drained {
+        let begun = Instant::now();
+        let mut last = None;
+        loop {
+            let now = self.shared.drained(pool, endpoint, &mut last);
+            let left = within.saturating_sub(begun.elapsed());
+            if !matches!(now, Drained::Left { .. }) || left.is_zero() {
+                return now;
+            }
+            std::thread::sleep(left.min(LOOK_EVERY));
+        }
+    }
+
+    /// Ends a drain (0.10): the endpoint may take requests again. It starts
+    /// without history, so a pool with active checks sends it traffic once it
+    /// passed them, and a pool with a slow start ramps it up. `false` when
+    /// there is no such endpoint or it was not draining.
+    pub fn restore_endpoint(&self, pool: &str, endpoint: &EndpointAddr) -> bool {
+        self.shared.restore(pool, endpoint)
+    }
+
+    /// Whether this proxy can serve now: what it listens on, and for each
+    /// pool how many endpoints can take a request (0.10).
+    ///
+    /// ```
+    /// let proxy = proxy_net::ProxyBuilder::new()
+    ///     .pool("app", proxy_net::Pool::new(["127.0.0.1:3000"]))
+    ///     .build()?;
+    /// let ready = proxy.handle().ready();
+    /// assert_eq!(ready.pools[0].healthy, 1);
+    /// assert!(!ready.is_ready()); // Nothing listens yet.
+    /// # Ok::<(), proxy_net::ProxyError>(())
+    /// ```
+    pub fn ready(&self) -> Readiness {
+        let rt = self.shared.runtime();
+        Readiness {
+            listening: self.shared.listening(),
+            pools: rt
+                .config
+                .pools()
+                .iter()
+                .zip(rt.pools.iter())
+                .map(|(cfg, p)| PoolReadiness {
+                    name: cfg.name().into(),
+                    healthy: p.health.healthy_count(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// How often `wait_drained` looks. Nothing on the way of a request wakes it,
+/// so requests pay nothing for it.
+const LOOK_EVERY: Duration = Duration::from_millis(5);
+
+/// What is left on an endpoint, from [`ProxyHandle::drained`] and
+/// [`ProxyHandle::wait_drained`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drained {
+    /// Nothing of this proxy runs on it, and nothing will until the drain
+    /// ends.
+    Empty,
+    /// These are still running on it.
+    #[non_exhaustive]
+    Left {
+        /// Requests, upgrades being opened not among them.
+        requests: u32,
+        /// WebSockets, open or being opened.
+        websockets: u32,
+    },
+    /// It cannot be told.
+    Unknown(DrainUnknown),
+}
+
+/// Why a [`Drained`] cannot be told.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrainUnknown {
+    /// The pool or the endpoint is not in the configuration.
+    NoSuchEndpoint,
+    /// The endpoint is not draining, so its count can rise at any moment.
+    NotDraining,
+}
+
+/// What a proxy listens on, in [`Readiness`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listening {
+    /// Nothing: not served yet, or stopped.
+    No,
+    /// Its own listener.
+    Yes,
+    /// A server the application runs, with `Proxy::service` mounted. The
+    /// proxy does not see whether that server listens or drains.
+    Elsewhere,
+    /// Its own listener is closed and the last requests finish.
+    Stopping,
+}
+
+/// Whether a proxy can serve, from [`ProxyHandle::ready`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Readiness {
+    /// What it listens on.
+    pub listening: Listening,
+    /// The pools, in configuration order.
+    pub pools: Vec<PoolReadiness>,
+}
+
+impl Readiness {
+    /// True when the proxy listens (or an application's server does, as far
+    /// as the proxy knows) and every pool has an endpoint that can take a
+    /// request.
+    pub fn is_ready(&self) -> bool {
+        matches!(self.listening, Listening::Yes | Listening::Elsewhere)
+            && self.pools.iter().all(|p| p.healthy > 0)
+    }
+}
+
+/// One pool in [`Readiness`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolReadiness {
+    /// The pool's name.
+    pub name: Box<str>,
+    /// Endpoints that can take a request: not draining, not ejected, and
+    /// past their active checks when the pool has some.
+    pub healthy: usize,
 }
 
 /// The health of every pool.
@@ -337,8 +503,10 @@ pub struct EndpointHealth {
     pub state: EndpointState,
     /// Whether the balancer may pick it now.
     pub eligible: bool,
-    /// Exchanges in flight on it.
+    /// Exchanges in flight on it, open WebSockets included (0.10).
     pub active: u32,
+    /// The open WebSockets among them (0.10).
+    pub websockets: u32,
     /// Open connections (in use and idle).
     pub open: u32,
     /// Idle pooled connections.

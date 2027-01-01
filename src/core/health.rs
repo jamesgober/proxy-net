@@ -40,7 +40,7 @@ pub enum EndpointState {
         /// When the ejection ends.
         until: Tick,
     },
-    /// Removed by a reload: finishes what it has, takes nothing new.
+    /// Being drained: finishes what it has, takes nothing new.
     Draining,
 }
 
@@ -406,6 +406,13 @@ impl HealthTable {
             let _ = self.ejected.fetch_sub(1, Ordering::AcqRel);
         }
         t
+    }
+
+    /// Ends a [`drain`](HealthTable::drain): the endpoint is `Unknown` again,
+    /// with no history. In a pool with active checks it takes traffic once it
+    /// passed them. Returns the transition, `None` when it was not draining.
+    pub fn restore(&self, id: EndpointId) -> Option<Transition> {
+        self.update(id, |w| (w.state == DRAINING).then(|| Word::unpack(UNKNOWN)))
     }
 
     /// The number of endpoints ejected now.

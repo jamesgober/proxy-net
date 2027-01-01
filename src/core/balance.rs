@@ -7,6 +7,8 @@
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
+#[cfg(feature = "client")]
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 
 use super::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, update_u32, update_u64};
@@ -28,8 +30,14 @@ const REQUEST_KEY: [u64; 2] = [0, 0];
 /// this one in a live change, so the requests still running on the old
 /// configuration stay counted.
 #[derive(Default)]
-struct Load {
-    active: AtomicU32,
+pub(crate) struct Load {
+    /// Requests and open WebSockets in the low half; above them `CLOSED`
+    /// while the endpoint drains. One word, so a request is counted and the
+    /// drain seen in one step. Shared, so a request on an older configuration
+    /// sees the drain too.
+    word: AtomicU64,
+    /// The WebSockets among them.
+    websockets: AtomicU32,
     /// Time to the response head in nanoseconds (EWMA with a weight of 1/8).
     ewma: AtomicU64,
     /// The share of answers that are server errors, out of `ERROR_ONE` (EWMA
@@ -37,6 +45,65 @@ struct Load {
     errors: AtomicU32,
     /// The share is far above the best endpoint's.
     failing: AtomicBool,
+}
+
+/// The name under which the running state keeps a count.
+#[cfg(feature = "client")]
+pub(crate) type LoadCount = Load;
+
+/// Set in `Load::word` while the endpoint drains.
+const CLOSED: u64 = 1 << 32;
+
+impl Load {
+    /// Requests and open WebSockets.
+    fn active(&self) -> u32 {
+        self.word.load(Ordering::Acquire) as u32
+    }
+
+    fn closed(&self) -> bool {
+        self.word.load(Ordering::Acquire) & CLOSED != 0
+    }
+
+    /// Counts one more, or refuses when the endpoint drains.
+    fn enter(&self) -> bool {
+        if self.word.fetch_add(1, Ordering::AcqRel) & CLOSED == 0 {
+            return true;
+        }
+        self.leave();
+        false
+    }
+
+    fn leave(&self) {
+        let _ = update_u64(&self.word, |w| (w as u32 > 0).then(|| w - 1));
+    }
+
+    fn open(&self) {
+        let _ = self.word.fetch_and(!CLOSED, Ordering::AcqRel);
+    }
+
+    /// Requests and WebSockets while the endpoint drains.
+    fn left(&self) -> Option<(u32, u32)> {
+        let word = self.word.load(Ordering::Acquire);
+        let active = word as u32;
+        let websockets = self.websockets.load(Ordering::Acquire).min(active);
+        (word & CLOSED != 0).then_some((active - websockets, websockets))
+    }
+}
+
+/// One WebSocket in an endpoint's count; dropping it gives the place back.
+#[cfg(feature = "ws")]
+pub(crate) struct WebSocketHold {
+    load: Arc<Load>,
+    total: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "ws")]
+impl Drop for WebSocketHold {
+    fn drop(&mut self) {
+        let _ = update_u32(&self.load.websockets, |n| n.checked_sub(1));
+        self.load.leave();
+        let _ = update_u64(&self.total, |n| n.checked_sub(1));
+    }
 }
 
 /// A share of server errors of one.
@@ -382,7 +449,9 @@ impl Balancer {
     }
 
     fn usable(&self, i: usize, exclude: &[EndpointId]) -> bool {
-        self.members[i].eligible.load(Ordering::Acquire) && !exclude.iter().any(|e| e.index() == i)
+        self.members[i].eligible.load(Ordering::Acquire)
+            && !self.members[i].load.closed()
+            && !exclude.iter().any(|e| e.index() == i)
     }
 
     /// True when a ramping endpoint takes this turn (it takes `ramp` percent
@@ -449,6 +518,28 @@ impl Balancer {
         }
     }
 
+    /// The count of endpoint `id`, for [`adopt_count`](Self::adopt_count).
+    #[cfg(feature = "client")]
+    pub(crate) fn count_of(&self, id: EndpointId) -> Option<Weak<LoadCount>> {
+        let m = self.members.get(id.index())?;
+        Some(Arc::downgrade(&m.load))
+    }
+
+    /// Continues a count for endpoint `id`, which a change removed and this
+    /// one adds again: requests from before the removal may still run there.
+    /// Everything else about it starts fresh.
+    #[cfg(feature = "client")]
+    pub(crate) fn adopt_count(&mut self, id: EndpointId, count: &Weak<LoadCount>) {
+        let (Some(m), Some(load)) = (self.members.get_mut(id.index()), count.upgrade()) else {
+            return;
+        };
+        load.ewma.store(0, Ordering::Relaxed);
+        load.errors.store(0, Ordering::Relaxed);
+        load.failing.store(false, Ordering::Relaxed);
+        load.open();
+        m.load = load;
+    }
+
     /// The slow-start share of `id`, in percent.
     pub fn ramp(&self, id: EndpointId) -> u32 {
         self.members
@@ -502,10 +593,7 @@ impl Balancer {
                         {
                             return id(if failing { b } else { a });
                         }
-                        let (aa, ab) = (
-                            ma.load.active.load(Ordering::Relaxed),
-                            mb.load.active.load(Ordering::Relaxed),
-                        );
+                        let (aa, ab) = (ma.load.active(), mb.load.active());
                         let pick_b = ab < aa
                             || (ab == aa
                                 && mb.load.ewma.load(Ordering::Relaxed)
@@ -614,8 +702,7 @@ impl Balancer {
         let (ma, mb) = (&self.members[a], &self.members[b]);
         let wa = ma.weight * u64::from(ma.ramp.load(Ordering::Relaxed));
         let wb = mb.weight * u64::from(mb.ramp.load(Ordering::Relaxed));
-        u64::from(ma.load.active.load(Ordering::Relaxed)) * wb
-            < u64::from(mb.load.active.load(Ordering::Relaxed)) * wa
+        u64::from(ma.load.active()) * wb < u64::from(mb.load.active()) * wa
     }
 
     fn round_robin(&self, schedule: &[u16], ok: &dyn Fn(usize) -> bool) -> Option<EndpointId> {
@@ -668,7 +755,7 @@ impl Balancer {
             if !ok(i) {
                 continue;
             }
-            if u64::from(self.members[i].load.active.load(Ordering::Relaxed)) < capacity {
+            if u64::from(self.members[i].load.active()) < capacity {
                 return Some(EndpointId(i as u16));
             }
             let _ = fallback.get_or_insert(i);
@@ -676,10 +763,88 @@ impl Balancer {
         fallback.map(|i| EndpointId(i as u16))
     }
 
-    /// An exchange started on `id`.
+    /// Counts an exchange on `id` unless the endpoint is draining. `false`
+    /// means nothing was counted and nothing may be sent there: pick again.
+    /// End it with [`finished`](Balancer::finished).
+    ///
+    /// ```
+    /// use proxy_net::core::{Balancer, EndpointId};
+    /// use proxy_net::{Pool, ProxyBuilder};
+    /// let config = ProxyBuilder::new().pool("app", Pool::new(["10.0.0.1:80"])).config()?;
+    /// let balancer = Balancer::new(config.pool("app").expect("pool"));
+    /// let id = EndpointId(0);
+    /// assert!(balancer.try_start(id));
+    /// balancer.drain(id);
+    /// assert!(!balancer.try_start(id));
+    /// assert_eq!(balancer.drained(id), Some((1, 0)));
+    /// balancer.finished(id, 0);
+    /// assert_eq!(balancer.drained(id), Some((0, 0)));
+    /// balancer.restore(id);
+    /// assert_eq!(balancer.drained(id), None);
+    /// # Ok::<(), proxy_net::ConfigError>(())
+    /// ```
+    pub fn try_start(&self, id: EndpointId) -> bool {
+        let Some(m) = self.members.get(id.index()) else {
+            return false;
+        };
+        if !m.load.enter() {
+            return false;
+        }
+        let _ = self.total_active.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Counts a WebSocket on `id` until the returned value is dropped, unless
+    /// the endpoint is draining.
+    #[cfg(feature = "ws")]
+    pub(crate) fn hold_websocket(&self, id: EndpointId) -> Option<WebSocketHold> {
+        let m = self.members.get(id.index())?;
+        if !m.load.enter() {
+            return None;
+        }
+        let _ = self.total_active.fetch_add(1, Ordering::AcqRel);
+        let _ = m.load.websockets.fetch_add(1, Ordering::AcqRel);
+        Some(WebSocketHold {
+            load: Arc::clone(&m.load),
+            total: Arc::clone(&self.total_active),
+        })
+    }
+
+    /// Stops new exchanges on `id`, in every balancer that shares its count.
+    /// [`HealthTable::drain`] and a [`refresh`](Balancer::refresh) keep picks
+    /// away from it; this also stops the ones already picked.
+    pub fn drain(&self, id: EndpointId) {
+        if let Some(m) = self.members.get(id.index()) {
+            let _ = m.load.word.fetch_or(CLOSED, Ordering::AcqRel);
+        }
+    }
+
+    /// Ends a [`drain`](Balancer::drain).
+    pub fn restore(&self, id: EndpointId) {
+        if let Some(m) = self.members.get(id.index()) {
+            m.load.open();
+        }
+    }
+
+    /// What is left on a draining endpoint: requests and WebSockets. Once
+    /// both are 0 they stay 0 until a [`restore`](Balancer::restore). `None`
+    /// when it is not draining, since the count could rise again.
+    pub fn drained(&self, id: EndpointId) -> Option<(u32, u32)> {
+        self.members.get(id.index())?.load.left()
+    }
+
+    /// Open WebSockets on `id`, which [`active`](Balancer::active) includes.
+    pub fn websockets(&self, id: EndpointId) -> u32 {
+        self.members
+            .get(id.index())
+            .map_or(0, |m| m.load.websockets.load(Ordering::Acquire))
+    }
+
+    /// An exchange started on `id`, draining or not; see
+    /// [`try_start`](Balancer::try_start).
     pub fn started(&self, id: EndpointId) {
         if let Some(m) = self.members.get(id.index()) {
-            let _ = m.load.active.fetch_add(1, Ordering::AcqRel);
+            let _ = m.load.word.fetch_add(1, Ordering::AcqRel);
             let _ = self.total_active.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -688,7 +853,7 @@ impl Balancer {
     /// or 0 when there was none) updates its latency estimate.
     pub fn finished(&self, id: EndpointId, latency_ns: u64) {
         if let Some(m) = self.members.get(id.index()) {
-            let _ = update_u32(&m.load.active, |a| a.checked_sub(1));
+            m.load.leave();
             let _ = update_u64(&self.total_active, |a| a.checked_sub(1));
             if latency_ns > 0 {
                 let _ = update_u64(&m.load.ewma, |old| {
@@ -704,11 +869,9 @@ impl Balancer {
         }
     }
 
-    /// Active exchanges on `id`.
+    /// Active exchanges on `id`, open WebSockets included.
     pub fn active(&self, id: EndpointId) -> u32 {
-        self.members
-            .get(id.index())
-            .map_or(0, |m| m.load.active.load(Ordering::Acquire))
+        self.members.get(id.index()).map_or(0, |m| m.load.active())
     }
 
     /// The latency estimate of `id`, in nanoseconds (0 before any).

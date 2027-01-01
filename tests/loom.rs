@@ -5,7 +5,7 @@
 
 use loom::sync::Arc;
 use loom::thread;
-use proxy_net::core::{EndpointId, HealthTable, Outcome, RetryBudget, Tick};
+use proxy_net::core::{Balancer, EndpointId, HealthTable, Outcome, RetryBudget, Tick};
 use proxy_net::{Outlier, Pool, PoolConfig, ProxyBuilder, Retry};
 
 fn pool(o: Outlier) -> PoolConfig {
@@ -78,5 +78,26 @@ fn loom_retry_budget_is_never_exceeded() {
             .sum::<usize>();
         assert_eq!(granted, 1);
         assert_eq!(b.retries(), 1);
+    });
+}
+
+/// A drain and a request at once: when the endpoint is seen empty, the
+/// request was not let in; when it was let in, it is seen.
+#[test]
+fn loom_an_empty_endpoint_stays_empty() {
+    loom::model(|| {
+        let b = Arc::new(Balancer::new(&pool(Outlier::default())));
+        let id = EndpointId(0);
+        let request = {
+            let b = Arc::clone(&b);
+            thread::spawn(move || b.try_start(id))
+        };
+        b.drain(id);
+        let seen = b.drained(id);
+        let entered = request.join().expect("join");
+        if seen == Some((0, 0)) {
+            assert!(!entered, "a request started after the endpoint was empty");
+        }
+        assert_eq!(b.drained(id), Some((u32::from(entered), 0)));
     });
 }

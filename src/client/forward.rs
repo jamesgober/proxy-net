@@ -388,12 +388,19 @@ impl Forward {
                         .as_ref()
                         .map(|e| e.tried().to_vec())
                         .unwrap_or_default();
-                    match rt
-                        .pools
-                        .get(self.pool)
-                        .and_then(|p| p.balancer.pick(self.parts.key, &tried))
-                    {
+                    // Counted from here, before anything is sent. A pick
+                    // that lost against a drain is made again.
+                    let picked = rt.pools.get(self.pool).and_then(|p| {
+                        loop {
+                            let id = p.balancer.pick(self.parts.key, &tried)?;
+                            if p.balancer.try_start(id) {
+                                return Some(id);
+                            }
+                        }
+                    });
+                    match picked {
                         Some(id) => {
+                            self.balanced = Some(id);
                             if let (Some(cfg), Some(e)) = (
                                 rt.config.pool_at(self.pool),
                                 rt.config
@@ -533,8 +540,6 @@ impl Forward {
                 }
                 self.admitted = Some(id);
             }
-            p.balancer.started(id);
-            self.balanced = Some(id);
         }
         let begun = Instant::now();
         match conns.take(
@@ -876,10 +881,12 @@ impl Forward {
         self.unbalance();
     }
 
-    /// Ends the current attempt's counts. What the balancer and the adaptive
-    /// limit learn is the endpoint's time to the response head, not how fast
-    /// the client sent or read.
+    /// Ends the current attempt's counts, and its connection first when the
+    /// attempt still has one: an endpoint counted empty has none of ours in
+    /// use. What the balancer and the adaptive limit learn is the endpoint's
+    /// time to the response head, not how fast the client sent or read.
     fn unbalance(&mut self) {
+        self.drop_conn();
         self.sent_at = None;
         let latency = self
             .answered_in
