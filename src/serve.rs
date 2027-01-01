@@ -486,6 +486,15 @@ impl ProxyService {
             peer: head.client().peer(),
             hops: head.client().hops(),
         };
+        if !crate::ws::can_be_accepted(&up.fields) {
+            // serve-net refuses it in its own words; the upstream is not
+            // asked at all.
+            let service = Arc::new(crate::ws::BridgeService {
+                bridges: Arc::clone(&self.bridges),
+            });
+            let target = serve_net::WebSocketTarget::shared(service);
+            return HeadAction::Upgrade(serve_net::UpgradeTarget::WebSocket(target));
+        }
         match crate::ws::open(&self.bridges, rt, route, pool, &up, env.connection()) {
             Ok(protocol) => {
                 let service = Arc::new(crate::ws::BridgeService {

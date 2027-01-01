@@ -6,10 +6,11 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use proxy_net::core::EndpointState;
+use proxy_net::client::{Connector, TcpConnector, UpstreamIo};
+use proxy_net::core::{EndpointState, ErrorClass, TimeoutKind};
 use proxy_net::{
     DrainUnknown, Drained, Endpoint, EndpointAddr, Listening, Pool, ProxyBuilder, ProxyHandle,
     Route, Running,
@@ -159,9 +160,9 @@ fn test_wait_drained_waits_for_a_running_request_then_says_empty() {
     assert_eq!(requests_left(soon), Some(1));
     up.go.store(true, Ordering::SeqCst);
     assert_eq!(h.wait_drained("app", &up.name(), LONG), Drained::Empty);
+    // The connection that carried it is closed already, not kept.
+    assert_eq!(h.health().pools[0].endpoints[0].open, 0);
     assert_eq!(status(client), 200);
-    // The connection that carried it is closed, not kept.
-    until("its connection closed", || up.still_open() == 0);
 }
 
 #[test]
@@ -225,21 +226,107 @@ fn test_an_endpoint_removed_while_waiting_is_followed_to_its_end() {
     until("the request arrived", || up.served() == 1);
     assert!(h.drain_endpoint("app", &up.name()));
     let done = Arc::new(AtomicBool::new(false));
+    let begun = Arc::new(AtomicBool::new(false));
     let waiting = {
         let (h, name, done) = (h.clone(), up.name(), Arc::clone(&done));
+        let begun = Arc::clone(&begun);
         std::thread::spawn(move || {
+            begun.store(true, Ordering::SeqCst);
             let d = h.wait_drained("app", &name, LONG);
             done.store(true, Ordering::SeqCst);
             d
         })
     };
-    std::thread::sleep(Duration::from_millis(30));
+    // It must have looked once before the removal.
+    until("it waits", || begun.load(Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(200));
     h.set_endpoints("app", &[other.endpoint()]).expect("remove");
     std::thread::sleep(Duration::from_millis(50));
     assert!(!done.load(Ordering::SeqCst), "said empty too early");
     up.go.store(true, Ordering::SeqCst);
     assert_eq!(waiting.join().expect("join"), Drained::Empty);
     assert_eq!(status(client), 200);
+}
+
+/// Connections that note, as they close, what their endpoint still counts.
+struct Noting {
+    handle: Arc<OnceLock<ProxyHandle>>,
+    at_close: Arc<Mutex<Vec<u32>>>,
+}
+
+struct Noted(Box<dyn UpstreamIo>, Noting);
+
+impl Connector for Noting {
+    fn connect(
+        &self,
+        endpoint: &EndpointAddr,
+        prelude: &[u8],
+        deadline: Instant,
+    ) -> Result<Box<dyn UpstreamIo>, ErrorClass> {
+        let io = TcpConnector::new().connect(endpoint, prelude, deadline)?;
+        let noting = Noting {
+            handle: Arc::clone(&self.handle),
+            at_close: Arc::clone(&self.at_close),
+        };
+        Ok(Box::new(Noted(io, noting)))
+    }
+}
+
+impl UpstreamIo for Noted {
+    fn send(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), ErrorClass> {
+        self.0.send(bytes, deadline)
+    }
+
+    fn recv(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Instant,
+        kind: TimeoutKind,
+    ) -> Result<usize, ErrorClass> {
+        self.0.recv(buf, deadline, kind)
+    }
+
+    fn is_reusable(&mut self) -> bool {
+        self.0.is_reusable()
+    }
+
+    fn close(&mut self) {
+        if let Some(h) = self.1.handle.get() {
+            let active = h.health().pools[0].endpoints[0].active;
+            self.1.at_close.lock().expect("lock").push(active);
+        }
+        self.0.close();
+    }
+}
+
+#[test]
+fn test_a_failed_request_is_counted_until_its_connection_is_closed() {
+    let up = Upstream::start();
+    let (handle, at_close) = (Arc::default(), Arc::default());
+    let running = ProxyBuilder::new()
+        .pool(
+            "app",
+            Pool::new([up.addr.to_string()])
+                .timeouts(proxy_net::Timeouts::default().response_head(Duration::from_millis(200))),
+        )
+        .route(Route::any().to("app"))
+        .connector(Noting {
+            handle: Arc::clone(&handle),
+            at_close: Arc::clone(&at_close),
+        })
+        .build()
+        .expect("build")
+        .serve("127.0.0.1:0")
+        .expect("serve");
+    let _ = handle.set(running.handle());
+    let addr = running.local_addr().expect("addr");
+    assert_eq!(status(send(addr, "/slow")), 504);
+    let seen = at_close.lock().expect("lock").clone();
+    assert!(!seen.is_empty(), "nothing was closed");
+    assert!(
+        seen.iter().all(|n| *n == 1),
+        "counts at the close: {seen:?}"
+    );
 }
 
 #[test]
@@ -253,6 +340,15 @@ fn test_a_client_that_leaves_gives_its_place_back() {
     assert!(h.drain_endpoint("app", &up.name()));
     assert_eq!(h.wait_drained("app", &up.name(), LONG), Drained::Empty);
     until("its connection closed", || up.still_open() == 0);
+}
+
+/// Tells the clients to stop, also when a check fails.
+struct StopAtEnd<'a>(&'a AtomicBool);
+
+impl Drop for StopAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 #[test]
@@ -276,6 +372,7 @@ fn test_nothing_arrives_after_empty_and_nothing_is_lost() {
                 })
             })
             .collect();
+        let ends = StopAtEnd(&stop);
         let mut late = 0;
         for round in 0..40 {
             let before = a.served();
@@ -292,7 +389,7 @@ fn test_nothing_arrives_after_empty_and_nothing_is_lost() {
             late += a.served() - at_empty;
             assert!(h.restore_endpoint("app", &a.name()));
         }
-        stop.store(true, Ordering::SeqCst);
+        drop(ends);
         let (mut asked, mut bad) = (0, 0);
         for c in clients {
             let (n, m) = c.join().expect("join");

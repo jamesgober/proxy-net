@@ -214,6 +214,26 @@ fn read_more(
     Ok(())
 }
 
+/// Whether an upgrade has what the server needs to accept it: one key of 16
+/// bytes in base64, and version 13 (RFC 6455, 4.2.1). serve-net decides; this
+/// only spares the upstream a connection for one that cannot be accepted.
+pub(crate) fn can_be_accepted(fields: &[(&str, &[u8])]) -> bool {
+    let only = |name: &str| {
+        let mut found = fields.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
+        match (found.next(), found.next()) {
+            (Some((_, v)), None) => Some(v.trim_ascii()),
+            _ => None,
+        }
+    };
+    let key = only("sec-websocket-key").and_then(|k| k.strip_suffix(b"=="));
+    only("sec-websocket-version") == Some(&b"13"[..])
+        && key.is_some_and(|k| {
+            k.len() == 22
+                && k.iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        })
+}
+
 /// What `open` needs from the client's request.
 pub(crate) struct Upgrade<'a> {
     pub fields: Vec<(&'a str, &'a [u8])>,
@@ -587,5 +607,29 @@ impl WebSocketService for BridgeService {
         let _ = flush(up, wire);
         wire.shutdown();
         live.closed.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_which_upgrades_reach_the_upstream() {
+        let key = ("Sec-WebSocket-Key", &b"dGhlIHNhbXBsZSBub25jZQ=="[..]);
+        let version = ("sec-websocket-version", &b"13"[..]);
+        assert!(can_be_accepted(&[key, version]));
+        for refused in [
+            &[key][..],
+            &[version],
+            &[key, key, version],
+            &[key, version, version],
+            &[key, ("sec-websocket-version", b"7")],
+            &[("sec-websocket-key", b"short"), version],
+            &[("sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZ!=="), version],
+            &[("sec-websocket-key", b"dGhlIHNhbXBsZSBub25jZQQQ"), version],
+        ] {
+            assert!(!can_be_accepted(refused), "{refused:?}");
+        }
     }
 }

@@ -422,11 +422,11 @@ at the same moment both hold (0.9.2, D-097). A discovery answer that arrives
 after a reload counts only if the pool still uses that source, and under the
 allowlist it has then.
 
-There is no call that ends a drain. To take an endpoint out for a while and
-bring it back, drain it, remove it with `set_endpoints` once its exchanges
-have finished, and add it again later: a change that removes an endpoint ends
-its drain (0.8, D-082), so it comes back as a new endpoint, with a slow-start
-ramp when the pool has one.
+`restore_endpoint(pool, addr)` ends a drain (0.10); see
+[Restarting the servers behind the proxy](#restarting-the-servers-behind-the-proxy).
+A change that removes an endpoint also ends its drain (0.8, D-082): added back
+later, it comes as a new endpoint, with a slow-start ramp when the pool has
+one.
 
 ---
 
@@ -468,6 +468,38 @@ from there apply to a proxy:
 - The new process starts with no health history: every endpoint's health is
   unknown again (see [At start](#health-checks-and-ejection)), drains made
   with `drain_endpoint` are gone, and pooled connections are new.
+
+### Restarting the servers behind the proxy
+
+One server at a time (0.10):
+
+1. `drain_endpoint(pool, addr)`: no new requests go there.
+2. `wait_drained(pool, addr, within)`. On `Empty` nothing of this proxy runs
+   there any more, and nothing will start until step 4. On `Left` the time was
+   up: wait again, or stop the server and lose that many requests and
+   WebSockets.
+3. Replace the server and start it.
+4. `restore_endpoint(pool, addr)`. In a pool with active checks the server
+   takes traffic once it has passed them; without them it takes traffic at
+   once, so wait until it answers before you restore it.
+
+What to know:
+
+- WebSockets do not end by themselves. An application that wants a quick
+  restart closes them when it is told to stop.
+- Each proxy counts only its own requests. With two proxies in front, drain
+  and wait on both.
+- An endpoint listed in two pools is drained and counted in each of them.
+- The health checker goes on checking a draining server. Its connections are
+  not in the count.
+- A request that is on an older configuration, where every endpoint drains by
+  now, gets a 503. That takes a change that adds an endpoint and a drain of
+  all the old ones within one request's time; a few seconds between the two
+  avoid it.
+
+`ready()` tells a supervisor or a load balancer in front whether this proxy is
+fit to serve: it listens, and every pool has a healthy endpoint. It is false
+before `serve` and while `Running::drain` runs.
 
 ---
 

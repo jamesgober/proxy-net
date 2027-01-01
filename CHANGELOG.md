@@ -11,6 +11,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ProxyHandle::wait_drained` and `drained`: whether anything of this proxy
+  still runs on a draining endpoint, how many requests and WebSockets do, or
+  why it cannot be told.
+- `ProxyHandle::restore_endpoint`: ends a drain.
+- `ProxyHandle::ready`: whether the proxy listens and each pool has an
+  endpoint that can take a request.
+- `EndpointHealth::websockets`; `Balancer::try_start`, `drain`, `restore`,
+  `drained`, and `websockets`; `HealthTable::restore`.
+
+### Changed
+
+- Open WebSockets count as active on their endpoint, so least connections and
+  power of two choices see them, and `EndpointHealth::active` includes them.
+- A drain also holds for requests that still run on an older configuration,
+  and for one that had picked the endpoint but not reached it.
+- A WebSocket upgrade without a valid key or with another version than 13 is
+  refused before the upstream is connected to.
+- While an endpoint drains, its connections close as their requests end
+  instead of going back to the pool.
+- An endpoint that is removed and added back while something still runs on it
+  continues its count. Everything else about it starts fresh, as before.
+
 ---
 
 ## [0.9.2] - 2027-01-01

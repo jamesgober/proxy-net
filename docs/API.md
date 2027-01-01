@@ -41,6 +41,7 @@
   - [`ProxyError`](#proxyerror)
 - [Live changes](#live-changes)
   - [`reload`, `set_endpoints`, `drain_endpoint`](#reload-set_endpoints-drain_endpoint)
+  - [`wait_drained`, `drained`, `restore_endpoint`, `ready`](#wait_drained-drained-restore_endpoint-ready)
   - [`Discovery`, `StaticDiscovery`, `DnsDiscovery`](#discovery-staticdiscovery-dnsdiscovery)
 - [Upstream protocols](#upstream-protocols)
   - [`ProxyProtocol`](#proxyprotocol)
@@ -366,6 +367,32 @@ handle.set_endpoints("default", &[proxy_net::Endpoint::parse("127.0.0.1:3001")?]
 handle.reload(proxy_net::ProxyBuilder::new().pool("default", proxy_net::Pool::new(["127.0.0.1:3002"])))?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+### `wait_drained`, `drained`, `restore_endpoint`, `ready`
+
+*0.10, feature `client`.*
+
+```rust,ignore
+impl ProxyHandle {
+    pub fn wait_drained(&self, pool: &str, endpoint: &EndpointAddr, within: Duration) -> Drained;
+    pub fn drained(&self, pool: &str, endpoint: &EndpointAddr) -> Drained;
+    pub fn restore_endpoint(&self, pool: &str, endpoint: &EndpointAddr) -> bool;
+    pub fn ready(&self) -> Readiness;
+}
+
+pub enum Drained { Empty, Left { requests: u32, websockets: u32 }, Unknown(DrainUnknown) }
+pub enum DrainUnknown { NoSuchEndpoint, NotDraining }
+pub struct Readiness { pub listening: Listening, pub pools: Vec<PoolReadiness> }
+pub enum Listening { No, Yes, Elsewhere, Stopping }
+pub struct PoolReadiness { pub name: Box<str>, pub healthy: usize }
+```
+
+- `Empty` holds until the drain ends: nothing of this proxy runs on the endpoint, and nothing will start there. Requests from before a live change count too.
+- `Left` is what remains when `within` is over, or now for `drained`, which does not wait.
+- `Unknown` is an answer at once: the endpoint is not in the configuration, or it is not draining, so its count could rise at any moment. A `restore_endpoint` while another thread waits ends that wait with `NotDraining`. An endpoint removed while a thread waits is followed to its end; ask before you remove it, not after.
+- `restore_endpoint` makes the endpoint `Unknown` with no history. With active checks it takes traffic once it passed them, and with a slow start it ramps up. `false` when there is no such endpoint or it was not draining.
+- `Readiness::is_ready` is true when the proxy listens (`Yes`, or `Elsewhere` for a server of your own, which the proxy does not see into) and every pool has a healthy endpoint.
+- All of these know this proxy only. Two proxies in front of a server each have to be asked.
 
 ### `Discovery`, `StaticDiscovery`, `DnsDiscovery`
 
