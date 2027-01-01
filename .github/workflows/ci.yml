@@ -89,6 +89,10 @@ jobs:
         run: cargo test --release --all-features --test deployment -- --nocapture
         env:
           PROXY_NET_E2E_SECONDS: "60"
+      # Prints how soon a restarted server has its full share of the requests
+      # (the numbers in docs/OPERATIONS.md).
+      - name: Time to the full share
+        run: cargo test --release --all-features --test full_share -- --nocapture
 
   loom:
     name: loom (model-checked concurrency)
