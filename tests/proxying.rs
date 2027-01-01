@@ -5,14 +5,14 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use proxy_net::core::EndpointState;
+use proxy_net::core::{EndpointState, ErrorClass, LimitKind};
 use proxy_net::{
-    EndpointAddr, HealthCheck, Limits, Observer, Pool, ProxyBuilder, Retry, Route, Running,
-    Timeouts,
+    EndpointAddr, Finished, HealthCheck, Limits, Observer, Pool, ProxyBuilder, Retry, Route,
+    Running, Timeouts,
 };
 
 /// An upstream that answers with what it received.
@@ -473,6 +473,40 @@ fn test_ambiguous_upstream_framing_is_502() {
             .route(Route::any().to("app")),
     );
     assert_eq!(status(&get(addr, "/")), 502);
+}
+
+#[test]
+fn test_a_response_with_too_many_fields_is_reported_as_answered() {
+    /// The status and failure of each exchange.
+    type Ends = Vec<(Option<u16>, Option<ErrorClass>)>;
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Ends>>);
+    impl Observer for Log {
+        fn finished(&self, f: &Finished<'_>) {
+            self.0.lock().expect("log").push((f.status, f.failure));
+        }
+    }
+    // More fields than serve-net sends, fewer than the response head limit.
+    let up = raw_upstream(|_| {
+        let fields = "X-F: 1\r\n".repeat(80);
+        Some(format!("HTTP/1.1 200 OK\r\n{fields}Content-Length: 2\r\n\r\nok").into_bytes())
+    });
+    let log = Log::default();
+    let (_p, addr) = serve(
+        ProxyBuilder::new()
+            .pool("app", Pool::new([up.to_string()]))
+            .observer(log.clone()),
+    );
+    let answer = get(addr, "/");
+    assert_eq!(status(&answer), 502, "{answer}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while log.0.lock().expect("log").is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        *log.0.lock().expect("log"),
+        [(Some(502), Some(ErrorClass::Limit(LimitKind::ResponseHead)))]
+    );
 }
 
 #[test]
