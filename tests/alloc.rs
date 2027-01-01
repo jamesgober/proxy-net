@@ -134,7 +134,7 @@ fn exchange(s: &mut TcpStream, count: usize) {
 /// 7 build http-net's `Request` (it cannot be reused, gap G-17), and 3 are
 /// the method, target, and `Host` copies in `RequestParts`. serve-net and
 /// http-net's response parsing make none.
-const MAX_PER_REQUEST: u64 = 12;
+const MAX_PER_REQUEST: u64 = 4;
 
 #[test]
 fn test_route_matching_allocates_nothing() {

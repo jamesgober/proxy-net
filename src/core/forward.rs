@@ -453,23 +453,13 @@ fn push_host_ip(ip: IpAddr, out: &mut Vec<u8>) {
     }
 }
 
-/// Writes one `Forwarded` element: `for`, `proto`, and `by` through
-/// parse-net, then `host` here, quoted unless it is a token.
-///
-/// parse-net 0.7 writes a host name bare. A `reg-name` may be empty or hold
-/// `,`, `;`, `=`, `(`, and `)`; written bare, the value does not parse, or a
-/// client's `Host` such as `x,proto=https` ends the pair and forges an element
-/// of its own. Nothing is left in `out` on `Err`, which is also returned for
-/// a host holding a byte no quoted string may carry unescaped (no valid host
-/// does).
+/// Writes one `Forwarded` element through parse-net, which quotes a host that
+/// is not a token: a `reg-name` may hold `,`, `;`, and `=`, and a client's
+/// `Host` such as `x,proto=https` must not forge an element of its own.
+/// Nothing is left in `out` on `Err`.
 fn write_element(e: &Element<'_>, out: &mut Vec<u8>) -> Result<(), ()> {
     let start = out.len();
-    let rest = Element { host: None, ..*e };
-    if parse_net::forwarded::write_element(&rest, out).is_err() {
-        out.truncate(start);
-        return Err(());
-    }
-    write_host_pair(e, start, out)
+    parse_net::forwarded::write_element(e, out).map_err(|_| out.truncate(start))
 }
 
 /// Adds `host` to the element that begins at `start`; on `Err` the element is
@@ -484,13 +474,15 @@ fn write_host_pair(e: &Element<'_>, start: usize, out: &mut Vec<u8>) -> Result<(
     out.extend_from_slice(b"host=");
     let at = out.len();
     match h.host {
-        Host::Name(name) => out.extend_from_slice(name),
         Host::V4(ip) => push_host_ip(ip.into(), out),
         Host::V6(ip) => push_host_ip(ip.into(), out),
-        Host::Future(literal) => {
-            out.push(b'[');
-            out.extend_from_slice(literal);
-            out.push(b']');
+        // The other kinds hold the client's bytes: parse-net checks them as
+        // it writes.
+        other => {
+            if other.write_to(out).is_err() {
+                out.truncate(start);
+                return Err(());
+            }
         }
     }
     if let Some(port) = h.port {
@@ -1129,6 +1121,36 @@ mod tests {
             let lines = [fwd];
             let parsed = parse_net::forwarded::parse(&lines, &limits).expect("parses");
             assert_eq!(parsed.iter().count(), 2);
+        }
+    }
+
+    #[test]
+    fn test_which_trusted_chains_are_kept() {
+        let c = config(one(Route::any()).forwarded(Forwarded::standard().append_trusted()));
+        let e = &c.pool("p").expect("p").endpoints()[0];
+        for (chain, kept) in [
+            ("for=10.0.0.1;proto=https", "for=10.0.0.1;proto=https, "),
+            ("for=10.0.0.1;proto=wss", "for=10.0.0.1;proto=wss, "),
+            // What a client sent before the trusted part does not matter, as
+            // long as it parses.
+            ("for=_x;proto=ftp, for=10.0.0.1", "for=10.0.0.1, "),
+            // A scheme that is not written back, and a pair given twice,
+            // whose value depends on the reader: the chain is replaced.
+            ("for=10.0.0.1;proto=ftp", ""),
+            ("for=_x;a=1;a=2, for=10.0.0.1", ""),
+            ("for=_x;for=_y, for=10.0.0.1", ""),
+        ] {
+            let facts = ForwardFacts::new(b"GET", b"/", b"h", e)
+                .client("192.0.2.9:1".parse().ok())
+                .chain("10.9.9.9:2".parse().ok(), 1);
+            let (out, _) = run(&c, &[("Forwarded", chain.as_bytes())], facts);
+            let got = core::str::from_utf8(out.get("forwarded").expect("forwarded"));
+            let this = if kept.is_empty() {
+                "for=192.0.2.9;proto=http;host=h"
+            } else {
+                "for=10.9.9.9;proto=http;host=h"
+            };
+            assert_eq!(got, Ok(&*alloc::format!("{kept}{this}")), "{chain}");
         }
     }
 

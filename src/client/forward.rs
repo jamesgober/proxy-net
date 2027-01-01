@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
-use http_net::{BodyFraming, ClientConn, ClientEvent, HttpError, Request};
+use http_net::{BodyFraming, ClientConn, ClientEvent, HttpError, OutgoingBody, RequestHeadRef};
 
 use super::pool::{Taken, UpstreamConn};
 use super::runtime::Runtime;
@@ -105,6 +105,42 @@ pub(crate) fn prelude(
     };
     out.truncate(n.unwrap_or(0));
     out
+}
+
+/// Fields a request head may have before its list goes to the heap.
+const FIELDS_IN_PLACE: usize = 32;
+
+/// Writes a request head with http-net, which checks every part of it. The
+/// body's length is declared, and http-net counts what is then sent.
+pub(crate) fn write_head(
+    http: &mut ClientConn,
+    method: &str,
+    target: &str,
+    list: &FieldList,
+    body: BodyFacts,
+    out: &mut Vec<u8>,
+) -> Result<(), HttpError> {
+    let mut few = [("", &b""[..]); FIELDS_IN_PLACE];
+    let many: Vec<(&str, &[u8])>;
+    let fields = match few.get_mut(..list.len()) {
+        Some(few) => {
+            for (place, field) in few.iter_mut().zip(list.iter()) {
+                *place = field;
+            }
+            &*few
+        }
+        None => {
+            many = list.iter().collect();
+            &*many
+        }
+    };
+    let body = match body {
+        BodyFacts::Length(n) => OutgoingBody::Length(n),
+        BodyFacts::Chunked => OutgoingBody::Chunked,
+        BodyFacts::None => OutgoingBody::Empty,
+    };
+    http.write_head(&RequestHeadRef::new(method, target, fields, body), out)
+        .map(|_| ())
 }
 
 /// An upstream response head read in place by the rewriting functions.
@@ -612,7 +648,8 @@ impl Forward {
         .upstream_tls(config.pool_at(self.pool).is_some_and(|p| p.tls().is_some()))
         .body(self.parts.body);
         let (mut list, mut target) = (spare::list(), spare::bytes());
-        let built = request_fields(
+        let invalid = || Failure::new(ErrorClass::Refused(RefusalKind::InvalidField));
+        let written = request_fields(
             &self.parts.fields,
             &facts,
             route,
@@ -622,30 +659,28 @@ impl Forward {
         )
         .map_err(Failure::new)
         .and_then(|()| {
-            let target = core::str::from_utf8(&target)
-                .map_err(|_| Failure::new(ErrorClass::Refused(RefusalKind::InvalidField)))?;
-            let mut request = Request::new(&self.parts.method, target);
-            for (name, value) in list.iter() {
-                request = request.header(name, value);
-            }
-            Ok(request)
+            let target = core::str::from_utf8(&target).map_err(|_| invalid())?;
+            let Some(conn) = self.conn.as_mut() else {
+                return Err(Failure::new(ErrorClass::UpstreamReset));
+            };
+            self.out.clear();
+            write_head(
+                &mut conn.http,
+                &self.parts.method,
+                target,
+                &list,
+                self.parts.body,
+                &mut self.out,
+            )
+            .map_err(|_| invalid())
         });
         spare::give_list(list);
         spare::give_bytes(target);
-        let mut request = built?;
-        request = match self.parts.body {
-            BodyFacts::Length(n) => request.content_length(n),
-            BodyFacts::Chunked => request.chunked(),
-            BodyFacts::None => request,
-        };
+        written?;
         let Some(conn) = self.conn.as_mut() else {
             return Err(Failure::new(ErrorClass::UpstreamReset));
         };
-        self.out.clear();
-        let invalid = |_| Failure::new(ErrorClass::Refused(RefusalKind::InvalidField));
-        conn.http
-            .send_request(&request, &mut self.out)
-            .map_err(invalid)?;
+        let invalid = |_| invalid();
         let has_body = !matches!(self.parts.body, BodyFacts::None);
         if has_body && !self.buffered.is_empty() {
             conn.http

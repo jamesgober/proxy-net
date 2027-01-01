@@ -111,6 +111,8 @@ const VALUES: &[&[u8]] = &[
     b"for=192.0.2.1",
     b"for=\"[2001:db8::1]:80\"",
     b"for=192.0.2.1;host=a.example;by=_hid;proto=https, for=unknown",
+    b"for=192.0.2.1;proto=wss, for=_a;proto=ftp",
+    b"for=192.0.2.1;x=1;x=2",
     b"for=_a, for=_b;host=\"h:1\"",
     b"for=1.1.1.1, for=2.2.2.2, for=3.3.3.3, for=4.4.4.4, for=5.5.5.5, for=6.6.6.6",
     b"for=",
@@ -234,6 +236,55 @@ fn pairs<'a>(fields: impl Iterator<Item = (&'a str, &'a [u8])>) -> Pairs {
     fields.map(|(n, v)| (n.into(), v.to_vec())).collect()
 }
 
+/// A head goes out as it did through http-net's `Request`: the same bytes, or
+/// the same refusal with nothing written. True when it was written.
+#[cfg(feature = "client")]
+fn sends_alike(list: &FieldList, target: &[u8], body: BodyFacts, i: i32) -> bool {
+    use http_net::{ClientConn, Request};
+    let target = core::str::from_utf8(target).expect("text");
+    let mut request = Request::new("POST", target);
+    for (name, value) in list.iter() {
+        request = request.header(name, value);
+    }
+    request = match body {
+        BodyFacts::Length(n) => request.content_length(n),
+        BodyFacts::Chunked => request.chunked(),
+        BodyFacts::None => request,
+    };
+    let (mut was_out, mut out) = (Vec::new(), Vec::new());
+    let (mut was_conn, mut conn) = (ClientConn::new(), ClientConn::new());
+    let was = was_conn.send_request(&request, &mut was_out);
+    let new = crate::client::forward::write_head(&mut conn, "POST", target, list, body, &mut out);
+    assert_eq!(new, was, "head {i}");
+    assert_eq!(out, was_out, "head {i}");
+    assert!(new.is_ok() || out.is_empty(), "head {i}");
+    // Both connections now take the same body.
+    for data in [&b"abc"[..], b""] {
+        let was = was_conn.send_body(data, &mut was_out);
+        assert_eq!(conn.send_body(data, &mut out), was, "body {i}");
+    }
+    assert_eq!(
+        conn.end_body(&mut out),
+        was_conn.end_body(&mut was_out),
+        "end {i}"
+    );
+    assert_eq!(out, was_out, "body {i}");
+    new.is_ok()
+}
+
+#[cfg(feature = "client")]
+#[test]
+fn test_more_fields_than_fit_in_place_all_go_out() {
+    for n in [30usize, 31, 32, 33, 200] {
+        let mut list = FieldList::new();
+        list.push("host", b"a");
+        for i in 1..n {
+            list.push(&format!("x-{i}"), b"v");
+        }
+        assert!(sends_alike(&list, b"/", BodyFacts::None, 0), "{n}");
+    }
+}
+
 #[test]
 fn test_heads_are_written_with_the_same_bytes_as_in_0_9_2() {
     let configs = configs();
@@ -251,8 +302,10 @@ fn test_heads_are_written_with_the_same_bytes_as_in_0_9_2() {
     let mut r = Random(20_270_101);
     let (mut out, mut target) = (FieldList::new(), Vec::new());
     let (mut old, mut old_target) = (reference::FieldList::new(), Vec::new());
+    #[cfg(feature = "client")]
+    let mut sent = 0u32;
     let (mut written, mut refused, mut trusted) = (0u32, 0u32, 0u32);
-    for i in 0..400_000 {
+    for i in 0..400_000i32 {
         let config = &configs[r.below(configs.len())];
         let route = config.routes().get(r.below(2)).expect("route");
         let input = fields(&mut r);
@@ -291,6 +344,10 @@ fn test_heads_are_written_with_the_same_bytes_as_in_0_9_2() {
                 "request {i}: {input:?} {facts:?}"
             );
             assert_eq!(target, old_target, "request {i}");
+            #[cfg(feature = "client")]
+            if i % 4 == 0 {
+                sent += u32::from(sends_alike(&out, &target, body, i));
+            }
         } else {
             refused += 1;
         }
@@ -305,6 +362,8 @@ fn test_heads_are_written_with_the_same_bytes_as_in_0_9_2() {
             );
         }
     }
+    #[cfg(feature = "client")]
+    assert!(sent > 30_000, "sent {sent}");
     // The set holds enough of each kind to mean something.
     assert!(
         written > 300_000 && refused > 10_000 && trusted > 200_000,

@@ -83,11 +83,11 @@ ws = ["serve", "serve-net/ws", "dep:ws-net"]
 # DEPENDENCIES
 # #################################
 [dependencies]
-# Field grammar: list parsing (Connection, Via) and Forwarded writing. 0.7
-# is the version http-net 0.10 pins, so both use one copy.
-parse-net = { version = "0.7", default-features = false, features = ["alloc"] }
+# Field grammar: list parsing (Connection, Via) and Forwarded writing. The
+# same line http-net and ws-net are on, so a build has one copy.
+parse-net = { version = "0.9.3", default-features = false, features = ["alloc"] }
 # The upstream HTTP/1.1 client (`ClientConn`), sans-IO.
-http-net = { version = "0.10", default-features = false, optional = true }
+http-net = { version = "0.10.1", default-features = false, optional = true }
 # Outbound TCP connections, deadlines, and the PROXY encoders.
 net-io = { version = "0.8.14", default-features = false, features = ["proxy"], optional = true }
 # The inbound engine.

@@ -17,9 +17,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary     = { version = "1", features = ["derive"] }
 proxy-net     = { path = ".." }
-parse-net     = { version = "0.7", default-features = false, features = ["alloc"] }
+parse-net     = { version = "0.9.3", default-features = false, features = ["alloc"] }
 # The first of the two parsers in the differential target.
-http-net      = "0.10"
+http-net      = "0.10.1"
 
 [[bin]]
 name  = "endpoint"

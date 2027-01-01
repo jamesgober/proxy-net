@@ -25,6 +25,11 @@
 - Rewriting a request or response head allocates nothing once its buffers have
   grown, except for a trusted `Forwarded` or `X-Forwarded-For` chain and more
   than four unusual `Connection` options. The bytes written are the same.
+- Request heads are written by http-net's `ClientConn::write_head`, without
+  building a request first. Needs http-net 0.10.1 and parse-net 0.9.3.
+- A trusted `Forwarded` chain is read by parse-net 0.9.3's rules: one with
+  `proto=ws` or `proto=wss` is now kept, and one with the same parameter twice
+  in an element is replaced, as any chain that does not parse.
 
 ---
 
