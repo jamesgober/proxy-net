@@ -457,6 +457,22 @@ let pool = Pool::new(["10.0.0.1:80"]).proxy_protocol(ProxyProtocol::v2());
 # let _ = pool;
 ```
 
+### `UnixPeer`
+
+*0.10.* Who has to be listening on the Unix sockets of a pool: see [Servers behind a Unix socket](OPERATIONS.md#servers-behind-a-unix-socket).
+
+```rust,ignore
+impl UnixPeer {
+    pub fn user(uid: u32) -> UnixPeer;
+    pub fn group(self, gid: u32) -> UnixPeer;   // the group as well
+    pub fn any() -> UnixPeer;
+}
+impl Pool { pub fn unix_peer(self, peer: UnixPeer) -> Pool; }
+impl TcpConnector { pub fn unix_peer(self, peer: UnixPeer) -> TcpConnector; }   // without it, sockets are refused
+```
+
+A connector of your own gets `EndpointAddr::Unix` as it is and has to check the listener itself.
+
 ### `UpstreamTls`, `UpstreamRoots`, `TlsConnector`
 
 *Shipped (0.5; connecting needs feature `tls`).*
@@ -796,7 +812,7 @@ impl Endpoint {
 impl FromStr for Endpoint { type Err = ConfigError; }
 ```
 
-`parse` reads `host:port`, `ip:port`, and `[ipv6]:port`. Host names follow RFC 1123 (labels of 1 to 63 letters, digits, and hyphens, not starting or ending with a hyphen, at most 253 bytes, the last label not all digits) and are stored in lowercase without a trailing dot. Refused: IPv6 zone ids, unbracketed IPv6, userinfo, paths, queries, fragments, a port of 0 or above 65,535, a port with a sign or a leading zero, an IPv4 address with a leading zero, and any byte outside letters, digits, `.`, `-`, `:`, `[`, `]`.
+`parse` reads `host:port`, `ip:port`, `[ipv6]:port`, and from 0.10 `unix:` with the absolute path of a socket (no control characters, at most 103 bytes, 107 on Linux). Host names follow RFC 1123 (labels of 1 to 63 letters, digits, and hyphens, not starting or ending with a hyphen, at most 253 bytes, the last label not all digits) and are stored in lowercase without a trailing dot. Refused: IPv6 zone ids, unbracketed IPv6, userinfo, paths, queries, fragments, a port of 0 or above 65,535, a port with a sign or a leading zero, an IPv4 address with a leading zero, and any byte outside letters, digits, `.`, `-`, `:`, `[`, `]`.
 
 The tier sets failover: tier 1 takes traffic only when tier 0 has no healthy endpoint (from 0.3).
 
@@ -822,7 +838,8 @@ Errors: `EndpointSyntax(kind)`; `weight`, `tier`, and `max_connections` are chec
 *Shipped.*
 
 ```rust,ignore
-pub enum EndpointAddr { Ip(SocketAddr), Name { host: Box<str>, port: u16 } }
+pub enum EndpointAddr { Ip(SocketAddr), Name { host: Box<str>, port: u16 },
+                       Unix(Box<str>) }   // 0.10: port() is 0, host_name() None
 impl EndpointAddr {
     pub fn port(&self) -> u16;
     pub fn host_name(&self) -> Option<&str>;
@@ -969,6 +986,7 @@ impl Pool {
     pub fn limits(self, limits: PoolLimits) -> Pool;
     pub fn proxy_protocol(self, version: ProxyProtocol) -> Pool;   // 0.5.0
     pub fn tls(self, tls: UpstreamTls) -> Pool;                    // 0.5.0
+    pub fn unix_peer(self, peer: UnixPeer) -> Pool;                // 0.10.0, needed with a `unix:` endpoint
     pub fn slow_start(self, ramp: Duration) -> Pool;               // 0.5.0
     pub fn discovery(self, source: impl Discovery) -> Pool;        // 0.5.0, feature `client`
     pub fn discovery_allow(self, ranges: &[&str]) -> Pool;         // 0.5.0
@@ -1502,6 +1520,7 @@ assert_eq!(
 | Class | Status | Retryable | Counts against health |
 |---|---|---|---|
 | `Connect`, `Tls` | 502 | yes | yes |
+| `UpstreamPeer` (0.10: the wrong user listens on a Unix socket; nothing was sent) | 502 | yes | yes |
 | `UpstreamReset` | 502 | yes (before any response byte) | yes |
 | `UpstreamStatus` (a status in `Retry::on_status`) | 502 | yes | yes |
 | `UpstreamProtocol`, `Desync` | 502 | no | yes |

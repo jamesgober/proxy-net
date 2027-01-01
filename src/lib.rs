@@ -104,7 +104,7 @@ pub use pool::{
 };
 pub use rewrite::{FORWARDING_SET, HeaderRule, HostHeader, PathCheck, PathPolicy};
 pub use route::Route;
-pub use upstream::{Cidr, ProxyProtocol, UpstreamRoots, UpstreamTls};
+pub use upstream::{Cidr, ProxyProtocol, UnixPeer, UpstreamRoots, UpstreamTls};
 
 #[cfg(feature = "client")]
 pub use crate::core::account::Attempts;

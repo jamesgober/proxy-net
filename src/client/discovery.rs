@@ -206,7 +206,9 @@ pub(crate) fn allowed(endpoints: Vec<Endpoint>, allow: &[crate::Cidr]) -> Vec<En
             .into_iter()
             .filter(|e| match e.addr() {
                 EndpointAddr::Ip(a) => !special(a.ip()),
-                _ => true,
+                EndpointAddr::Name { .. } => true,
+                // A source of addresses never picks a socket of this host.
+                EndpointAddr::Unix(_) => false,
             })
             .collect();
     }
@@ -222,6 +224,14 @@ pub(crate) fn allowed(endpoints: Vec<Endpoint>, allow: &[crate::Cidr]) -> Vec<En
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_source_cannot_name_a_socket() {
+        let eps = vec![Endpoint::parse("unix:/run/app.sock").expect("e")];
+        let all = vec!["0.0.0.0/0".parse().expect("cidr")];
+        assert!(allowed(eps.clone(), &[]).is_empty());
+        assert!(allowed(eps, &all).is_empty());
+    }
 
     #[test]
     fn test_allowlist_filters() {

@@ -24,6 +24,12 @@
 - `EndpointHealth::unproven`; `Balancer::choose`, `choose_proven`, `distrust`,
   and `is_unproven`, with `core::Choice` and `core::Trial`;
   `Exchange::is_repeatable`, `Event::UnprovenError`, and `Action::SecondTry`.
+- Endpoints behind a Unix socket, `unix:/run/app/http.sock`
+  (`EndpointAddr::Unix`), on Unix systems. `Pool::unix_peer(UnixPeer::user(uid))`
+  says who has to be listening there and is required; it is checked for each
+  new connection before the first byte, WebSockets and health checks included.
+  Anyone else ends the attempt with `ErrorClass::UpstreamPeer`. Needs net-io
+  0.8.18.
 - `EndpointHealth::attempts` and `ProxyStats::requests`: how every attempt at
   an endpoint and every request ended, each in exactly one of a few counters.
   `Drained::Empty` carries the attempts of the endpoint that emptied. An

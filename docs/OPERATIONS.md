@@ -35,6 +35,7 @@
 - [Live changes](#live-changes)
 - [Draining and restarts](#draining-and-restarts)
 - [Discovery and the allowlist](#discovery-and-the-allowlist)
+- [Servers behind a Unix socket](#servers-behind-a-unix-socket)
 - [TLS to upstreams](#tls-to-upstreams)
 - [The PROXY protocol to upstreams](#the-proxy-protocol-to-upstreams)
 - [The WebSocket bridge](#the-websocket-bridge)
@@ -585,6 +586,51 @@ The cost is per refresh only.
 
 ---
 
+## Servers behind a Unix socket
+
+Since 0.10, on Linux, macOS, and the BSDs. An application on the same host can
+listen on a socket in the file system instead of a port, so that no other user
+of the host can reach it past the proxy:
+
+```rust
+use proxy_net::{Pool, UnixPeer};
+// The account the application runs as: `id -u app`.
+let pool = Pool::new(["unix:/run/app/http.sock"]).unix_peer(UnixPeer::user(990));
+# let _ = pool;
+```
+
+`unix_peer` is required: the proxy refuses to build a pool with a socket that
+does not say who listens there. `UnixPeer::user(uid)` names the user,
+`.group(gid)` adds the group, and `UnixPeer::any()` asks for nobody in
+particular.
+
+- The system says which user listens. That is checked for every new
+  connection, WebSockets and health checks included, before the first byte. If
+  it is another user, the connection is closed, nothing was sent, and the
+  attempt ends with `UpstreamPeer`: the client gets a 502 or the request goes
+  to another endpoint, and it counts against the endpoint's health.
+- When a live change names another user, connections made before it are not
+  used again. A request that is under way ends on the one it has.
+- A socket that an init system opens and hands to the application (socket
+  activation) belongs to the init system's user, usually root:
+  `UnixPeer::user(0)`.
+- The path is absolute and at most 103 bytes, 107 on Linux. The proxy needs
+  write permission on the socket and search permission on its folders.
+- Use `UnixPeer::any()` only for a folder that no untrusted user can write to:
+  whoever can, may put a socket of their own in its place.
+- There is no TLS over a socket; the two together are refused.
+- Discovery never adds a socket, whatever its source answers.
+- `HostHeader::Endpoint` and the health check send `Host: localhost`, unless
+  the endpoint has a `server_name` or the check a host of its own.
+- On Linux a connect waits for a listener whose queue is full, up to the
+  `connect` timeout. macOS and FreeBSD refuse it at once.
+- Windows has such sockets but does not say who listens, so the pool is refused
+  there.
+- Cost: one question to the system per new connection, none per request on a
+  kept one.
+
+---
+
 ## TLS to upstreams
 
 `Pool::tls(UpstreamTls)` (connecting needs feature `tls`; building it needs a
@@ -871,6 +917,7 @@ answering.
 | 413 | `Limit(RequestBody)` | the body is over `max_request_body` |
 | 501 | `Refused(Protocol)` | the request came over HTTP/2, which is not supported (0.9); only on a serve-net server of your own that offers it |
 | 502 | `Connect`, `Tls` | the upstream could not be reached, or its certificate did not verify |
+| 502 | `UpstreamPeer` | another user than `Pool::unix_peer` names listens on the Unix socket; nothing was sent to it (0.10). Look at who owns the process before you change the setting |
 | 502 | `UpstreamReset`, `UpstreamProtocol` | the upstream closed early or answered with something that did not parse strictly, ambiguous framing included |
 | 502 | `UpstreamStatus` | the upstream answered a status in `Retry::on_status` and the retries ran out |
 | 502 | `Limit(ResponseBody / ResponseHead)` | the response is over `max_response_body` or `max_response_head` |

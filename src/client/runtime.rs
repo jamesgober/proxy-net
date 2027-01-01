@@ -126,7 +126,10 @@ fn connector_for(
 /// The pool's TCP connector: names checked at each dial when its endpoints
 /// come from discovery with no allowlist (D-079).
 fn tcp_for(pool: &crate::pool::PoolConfig) -> super::connector::TcpConnector {
-    let tcp = super::connector::TcpConnector::new();
+    let mut tcp = super::connector::TcpConnector::new();
+    if let Some(peer) = pool.unix_peer() {
+        tcp = tcp.unix_peer(peer);
+    }
     if pool.guards_names() {
         tcp.guarding_names()
     } else {
@@ -177,7 +180,8 @@ impl Runtime {
                 let q = &r.config.pools()[i];
                 let same = q.tls() == p.tls()
                     && q.proxy_protocol() == p.proxy_protocol()
-                    && q.guards_names() == p.guards_names();
+                    && q.guards_names() == p.guards_names()
+                    && q.unix_peer() == p.unix_peer();
                 transport = r.pools[i].transport.wrapping_add(u32::from(!same));
             }
             let mut limits = p

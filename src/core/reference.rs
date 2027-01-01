@@ -245,8 +245,9 @@ fn push_host(facts: &ForwardFacts<'_>, route: &CompiledRoute, out: &mut FieldLis
                         }
                     },
                     (None, EndpointAddr::Name { host, .. }) => v.extend_from_slice(host.as_bytes()),
+                    (None, EndpointAddr::Unix(_)) => v.extend_from_slice(b"localhost"),
                 }
-                if port != default {
+                if port != default && !matches!(e.addr(), EndpointAddr::Unix(_)) {
                     let _ = write!(Bytes(v), ":{port}");
                 }
             });

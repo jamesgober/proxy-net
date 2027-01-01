@@ -6,10 +6,10 @@ use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 use core::time::Duration;
 
-use crate::endpoint::{self, Endpoint};
+use crate::endpoint::{self, Endpoint, EndpointAddr};
 use crate::error::{ConfigError, ConfigItem, ConfigReason};
 use crate::syntax;
-use crate::upstream::{Cidr, ProxyProtocol, UpstreamTls};
+use crate::upstream::{Cidr, ProxyProtocol, UnixPeer, UpstreamTls};
 
 /// The most endpoints one pool may hold.
 pub const MAX_ENDPOINTS: usize = 4096;
@@ -40,6 +40,7 @@ pub struct Pool {
     limits: PoolLimits,
     proxy_protocol: ProxyProtocol,
     tls: Option<UpstreamTls>,
+    unix_peer: Option<UnixPeer>,
     slow_start: Duration,
     allow: Vec<Cidr>,
     allow_error: Option<ConfigError>,
@@ -54,8 +55,8 @@ enum PendingEndpoint {
 }
 
 impl Pool {
-    /// A pool of the endpoints written as `host:port`, `ip:port`, or
-    /// `[ipv6]:port`, with the default policies: round robin, passive health,
+    /// A pool of the endpoints written as `host:port`, `ip:port`,
+    /// `[ipv6]:port`, or `unix:/path`, with the default policies: round robin, passive health,
     /// two attempts for idempotent requests, and the default timeouts and
     /// limits.
     pub fn new<I, S>(endpoints: I) -> Pool
@@ -76,6 +77,7 @@ impl Pool {
             limits: PoolLimits::default(),
             proxy_protocol: ProxyProtocol::Off,
             tls: None,
+            unix_peer: None,
             slow_start: Duration::ZERO,
             allow: Vec::new(),
             allow_error: None,
@@ -145,6 +147,19 @@ impl Pool {
     /// TLS toward the endpoints (feature `tls` to connect with it).
     pub fn tls(mut self, tls: UpstreamTls) -> Pool {
         self.tls = Some(tls);
+        self
+    }
+
+    /// Who has to be listening on the pool's Unix sockets (0.10). A pool with a
+    /// `unix:` endpoint needs it; [`UnixPeer::any`] asks for nobody in
+    /// particular. Connections to anyone else are refused with
+    /// [`ErrorClass::UpstreamPeer`](crate::core::ErrorClass::UpstreamPeer),
+    /// before a byte is sent, and never tried another way.
+    ///
+    /// A connector of your own ([`ProxyBuilder::connector`](crate::ProxyBuilder))
+    /// has to check this itself.
+    pub fn unix_peer(mut self, peer: UnixPeer) -> Pool {
+        self.unix_peer = Some(peer);
         self
     }
 
@@ -243,6 +258,20 @@ impl Pool {
                 PendingEndpoint::Parsed(e) => e,
             };
             e.validate().map_err(at)?;
+            if matches!(e.addr(), EndpointAddr::Unix(_)) {
+                let what = if !cfg!(unix) {
+                    Some("a Unix-socket endpoint needs a Unix system: no other tells who listens")
+                } else if self.tls.is_some() {
+                    Some("tls: a Unix-socket endpoint has no TLS")
+                } else if self.unix_peer.is_none() {
+                    Some("a Unix-socket endpoint needs Pool::unix_peer: say who listens there")
+                } else {
+                    None
+                };
+                if let Some(what) = what {
+                    return Err(at(ConfigReason::Inconsistent { what }));
+                }
+            }
             if endpoints.iter().any(|x| x.addr() == e.addr()) {
                 return Err(at(ConfigReason::DuplicateEndpoint));
             }
@@ -276,6 +305,7 @@ impl Pool {
             limits: self.limits,
             proxy_protocol: self.proxy_protocol,
             tls: self.tls,
+            unix_peer: self.unix_peer,
             slow_start: self.slow_start,
             allow: self.allow.into_boxed_slice(),
         })
@@ -313,6 +343,7 @@ pub struct PoolConfig {
     limits: PoolLimits,
     proxy_protocol: ProxyProtocol,
     tls: Option<UpstreamTls>,
+    unix_peer: Option<UnixPeer>,
     slow_start: Duration,
     allow: Box<[Cidr]>,
     /// Discovered endpoints with no allowlist: a name's addresses are checked
@@ -326,6 +357,11 @@ impl PoolConfig {
     #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) fn guards_names(&self) -> bool {
         self.guard_names
+    }
+
+    /// Who has to be listening on the pool's Unix sockets.
+    pub fn unix_peer(&self) -> Option<UnixPeer> {
+        self.unix_peer
     }
 
     /// The pool's name.
@@ -1507,5 +1543,24 @@ x-b: smuggled",
         assert_eq!(l.idle_timeout_value(), Duration::from_secs(4));
         assert_eq!(l.max_exchanges_per_connection_value(), 1000);
         assert_eq!(l.fresh_for_value(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_a_unix_socket_needs_to_say_who_listens() {
+        let of = |p: Pool| p.compile("p").map_err(|e| e.reason().clone());
+        let socket = || Pool::new(["10.0.0.1:80", "unix:/run/app.sock"]);
+        let refused = |p| matches!(of(p), Err(ConfigReason::Inconsistent { .. }));
+        assert!(refused(socket()));
+        let tls = socket().unix_peer(UnixPeer::any()).tls(UpstreamTls::new());
+        assert!(refused(tls));
+        let fine = of(socket().unix_peer(UnixPeer::user(990)));
+        if cfg!(unix) {
+            let pool = fine.expect("accepted");
+            assert_eq!(pool.unix_peer(), Some(UnixPeer::user(990)));
+        } else {
+            assert!(matches!(fine, Err(ConfigReason::Inconsistent { .. })));
+        }
+        // Without such an endpoint it may be there and does nothing.
+        assert!(of(Pool::new(["10.0.0.1:80"]).unix_peer(UnixPeer::any())).is_ok());
     }
 }

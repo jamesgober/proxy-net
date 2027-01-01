@@ -5,7 +5,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use proxy_net::Endpoint;
+use proxy_net::{Endpoint, EndpointAddr};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = core::str::from_utf8(data) else {
@@ -15,6 +15,7 @@ fuzz_target!(|data: &[u8]| {
         let written = e.addr().to_string();
         let again = Endpoint::parse(&written).expect("a written endpoint parses");
         assert_eq!(again.addr(), e.addr(), "{text:?} -> {written:?}");
-        assert!(e.addr().port() != 0);
+        let socket = matches!(e.addr(), EndpointAddr::Unix(_));
+        assert_eq!(e.addr().port() == 0, socket);
     }
 });

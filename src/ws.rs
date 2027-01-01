@@ -24,6 +24,7 @@ use crate::core::account::{Reached, Then};
 use crate::core::balance::WebSocketHold;
 use crate::core::{ErrorClass, FieldList, ForwardFacts, Outcome, request_fields};
 use crate::endpoint::EndpointAddr;
+use crate::pool::PoolConfig;
 
 /// Fields ws-net writes itself on the upstream handshake.
 const OWN: &[&str] = &[
@@ -59,12 +60,78 @@ fn intern(name: &str) -> Option<&'static str> {
     Some(leaked)
 }
 
+/// The upstream's socket: TCP, or a Unix socket.
+enum Sock {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+/// The same call on either kind.
+macro_rules! each {
+    ($sock:expr, $s:ident => $call:expr) => {
+        match $sock {
+            Sock::Tcp($s) => $call,
+            #[cfg(unix)]
+            Sock::Unix($s) => $call,
+        }
+    };
+}
+
+impl Sock {
+    fn try_clone(&self) -> std::io::Result<Sock> {
+        Ok(match self {
+            Sock::Tcp(s) => Sock::Tcp(s.try_clone()?),
+            #[cfg(unix)]
+            Sock::Unix(s) => Sock::Unix(s.try_clone()?),
+        })
+    }
+
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        each!(self, s => s.set_read_timeout(d))
+    }
+
+    fn set_write_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        each!(self, s => s.set_write_timeout(d))
+    }
+
+    fn shutdown(&self) {
+        let _ = each!(self, s => s.shutdown(std::net::Shutdown::Both));
+    }
+
+    /// The TCP stream, for TLS: a Unix socket has none.
+    #[cfg(feature = "tls")]
+    fn tcp(&self) -> Option<&TcpStream> {
+        match self {
+            Sock::Tcp(s) => Some(s),
+            #[cfg(unix)]
+            Sock::Unix(_) => None,
+        }
+    }
+}
+
+impl Read for &Sock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        each!(self, s => (&*s).read(buf))
+    }
+}
+
+impl Write for &Sock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        each!(self, s => (&*s).write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        each!(self, s => (&*s).flush())
+    }
+}
+
 /// The write side of the upstream socket, with TLS on it for a pool that
 /// has TLS.
 enum Wire {
-    Plain(TcpStream),
+    Plain(Sock),
     #[cfg(feature = "tls")]
-    Tls(TcpStream, Box<crate::client::split::TlsHalf>),
+    Tls(Sock, Box<crate::client::split::TlsHalf>),
 }
 
 impl Wire {
@@ -81,7 +148,7 @@ impl Wire {
     /// Sends from `bytes`: how many went, or 0 when TLS must read more first.
     fn send(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         match self {
-            Wire::Plain(w) => w.write_all(bytes).map(|()| bytes.len()),
+            Wire::Plain(w) => (&*w).write_all(bytes).map(|()| bytes.len()),
             #[cfg(feature = "tls")]
             Wire::Tls(w, half) => half.send(bytes, &mut &*w),
         }
@@ -90,13 +157,11 @@ impl Wire {
     /// Ends the connection (`close_notify` first with TLS).
     fn shutdown(&mut self) {
         match self {
-            Wire::Plain(w) => {
-                let _ = w.shutdown(std::net::Shutdown::Both);
-            }
+            Wire::Plain(w) => w.shutdown(),
             #[cfg(feature = "tls")]
             Wire::Tls(w, half) => {
                 half.close(&mut &*w);
-                let _ = w.shutdown(std::net::Shutdown::Both);
+                w.shutdown();
             }
         }
     }
@@ -105,7 +170,7 @@ impl Wire {
 /// An upstream WebSocket that passed its handshake, waiting for serve-net's
 /// 101 to the client.
 struct Pending {
-    read: TcpStream,
+    read: Sock,
     wire: Wire,
     conn: Connection,
     idle: Duration,
@@ -153,7 +218,10 @@ impl Bridges {
     }
 }
 
-fn dial(addr: &EndpointAddr, guard: bool, deadline: Instant) -> Result<TcpStream, ErrorClass> {
+/// Connects to the endpoint. The listener behind a Unix socket is checked first
+/// ([`Pool::unix_peer`](crate::Pool::unix_peer)), as for any request.
+fn dial(addr: &EndpointAddr, pool: &PoolConfig, deadline: Instant) -> Result<Sock, ErrorClass> {
+    let guard = pool.guards_names();
     let addrs: Vec<SocketAddr> = match addr {
         EndpointAddr::Ip(a) => vec![*a],
         EndpointAddr::Name { host, port } if guard => {
@@ -163,6 +231,20 @@ fn dial(addr: &EndpointAddr, guard: bool, deadline: Instant) -> Result<TcpStream
             .to_socket_addrs()
             .map_err(|_| ErrorClass::Connect)?
             .collect(),
+        #[cfg(unix)]
+        EndpointAddr::Unix(path) => {
+            let limits = net_io::Limits::default();
+            let conn =
+                crate::client::connector::dial_unix(path, pool.unix_peer(), limits, deadline)?;
+            let peer = pool.unix_peer();
+            return conn
+                .into_std_if(|c| peer.is_some_and(|p| p.accepts(c.uid, c.gid)))
+                .map(Sock::Unix)
+                .map_err(|_| ErrorClass::UpstreamPeer);
+        }
+        // Refused when the configuration was built.
+        #[cfg(not(unix))]
+        EndpointAddr::Unix(_) => return Err(ErrorClass::UpstreamPeer),
     };
     for a in addrs {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -171,7 +253,7 @@ fn dial(addr: &EndpointAddr, guard: bool, deadline: Instant) -> Result<TcpStream
         }
         if let Ok(s) = TcpStream::connect_timeout(&a, left) {
             let _ = s.set_nodelay(true);
-            return Ok(s);
+            return Ok(Sock::Tcp(s));
         }
     }
     Err(ErrorClass::Connect)
@@ -180,7 +262,7 @@ fn dial(addr: &EndpointAddr, guard: bool, deadline: Instant) -> Result<TcpStream
 /// Reads once from the upstream within `deadline` and appends the
 /// plaintext to `into`.
 fn read_more(
-    read: &TcpStream,
+    read: &Sock,
     wire: &mut Wire,
     into: &mut Vec<u8>,
     deadline: Instant,
@@ -286,20 +368,24 @@ pub(crate) fn open(
     let mut reached = Reached::Nothing;
     let result = (|| {
         let deadline = Instant::now() + timeouts.connect_value();
-        let mut stream = dial(endpoint.addr(), cfg.guards_names(), deadline)?;
+        let stream = dial(endpoint.addr(), cfg, deadline)?;
         stream
             .set_write_timeout(Some(timeouts.write_idle_value()))
             .map_err(|_| ErrorClass::Connect)?;
         let pre = prelude(cfg.proxy_protocol(), up.client, rt.listener, up.host);
         if !pre.is_empty() {
-            stream.write_all(&pre).map_err(|_| ErrorClass::Connect)?;
+            (&stream).write_all(&pre).map_err(|_| ErrorClass::Connect)?;
         }
         let write = stream.try_clone().map_err(|_| ErrorClass::UpstreamReset)?;
         #[cfg(feature = "tls")]
         let mut wire = match &tls {
             Some(t) => {
                 let session = t.session(endpoint.addr())?;
-                let half = crate::client::split::TlsHalf::handshake(session, &stream, deadline)?;
+                let half = crate::client::split::TlsHalf::handshake(
+                    session,
+                    stream.tcp().ok_or(ErrorClass::Tls)?,
+                    deadline,
+                )?;
                 Wire::Tls(write, Box::new(half))
             }
             None => Wire::Plain(write),
@@ -463,11 +549,11 @@ fn flush(conn: &mut Connection, wire: &mut Wire) -> Flushed {
 /// Upstream to client: reads the upstream, re-frames each message for the
 /// client through serve-net's sender, until either side closes. `live` comes
 /// before `read`, so the socket is closed before the count goes down.
-fn pump(live: Arc<Live>, mut read: TcpStream, sender: WsSender, idle: Duration) {
+fn pump(live: Arc<Live>, read: Sock, sender: WsSender, idle: Duration) {
     let _ = read.set_read_timeout(Some(idle));
     let mut buf = vec![0u8; 16 * 1024];
     loop {
-        let n = match read.read(&mut buf) {
+        let n = match (&read).read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };

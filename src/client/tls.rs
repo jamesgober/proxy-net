@@ -82,6 +82,7 @@ impl TlsConnector {
             (Some(n), _) => n.clone(),
             (None, EndpointAddr::Name { host, .. }) => host.to_string(),
             (None, EndpointAddr::Ip(a)) => a.ip().to_string(),
+            (None, EndpointAddr::Unix(_)) => return Err(ErrorClass::Tls),
         };
         self.client.connect(&name).map_err(|_| ErrorClass::Tls)
     }
