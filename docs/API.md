@@ -15,7 +15,7 @@
 <br>
 
 > Every public item of `proxy-net`: what it does, its parameters, its errors,
-> and examples. **Version `0.9.0`.** This file is the API
+> and examples. **Version `0.9.1`.** This file is the API
 > contract: items marked *shipped* are in this build; items marked with a
 > later version are the locked shape of what comes next, and their names and
 > signatures change only with a migration note.
@@ -119,6 +119,7 @@ proxy-net receives requests that serve-net has already admitted, picks an upstre
 | 0.7.0 | hardening: `Inbound::read_buffer`, the experimental `PoolLimits::adaptive_concurrency`, `EndpointHealth::adaptive_limit` (*shipped*) |
 | 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len`, `HealthCheck::header`; a kept connection closed before answering is retried (*shipped*) |
 | 0.9.0 | serve-net 0.12, tls-net 0.13; late health checks left out (`Observer::health_check_discarded`); `RefusalKind::Protocol`: HTTP/2 is not supported on a server of your own (*shipped*) |
+| 0.9.1 | what is measured on an endpoint stays across live changes; `Balancer::answered` and `is_failing`, `EndpointHealth::failing` (*shipped*) |
 | 0.10.0 | an upstream behind a Unix socket, with a check of the user it runs as |
 
 ### Features
@@ -235,7 +236,8 @@ pub struct PoolHealth { pub name: Box<str>, pub endpoints: Vec<EndpointHealth> }
 pub struct EndpointHealth { pub addr: EndpointAddr, pub state: EndpointState, pub eligible: bool,
                             pub active: u32, pub open: u32, pub idle: u32, pub latency_ns: u64,
                             pub ramp: u32,    // slow-start share in percent, 100 when not ramping
-                            pub adaptive_limit: Option<u32> }   // 0.7: the adaptive limit, when on
+                            pub adaptive_limit: Option<u32>,   // 0.7: the adaptive limit, when on
+                            pub failing: bool }   // 0.9.1: answers far more 5xx than the best endpoint
 pub struct ProxyStats { pub exchanges: u64, pub succeeded: u64, pub failed: u64, pub retries: u64,
                         pub refused: u64, pub desyncs: u64,
                         pub active: u64 }   // 0.8: exchanges in flight, at most Limits::max_exchanges
@@ -352,7 +354,7 @@ impl ProxyHandle {
 }
 ```
 
-- `reload` checks the new configuration (asking discovery sources again), builds its running state beside the current one, and swaps it in. An endpoint in both (same pool name and address) keeps its health, its pooled connections, and its slow-start ramp; one that is gone takes nothing new and finishes what it has. On an error the running configuration is unchanged.
+- `reload` checks the new configuration (asking discovery sources again), builds its running state beside the current one, and swaps it in. An endpoint in both (same pool name and address) keeps its health, its slow-start ramp, its pooled connections, and what was measured on it (active requests, latency, adaptive limit); one that is gone takes nothing new and finishes what it has. On an error the running configuration is unchanged.
 - `set_endpoints` replaces one pool's endpoints the same way, without asking discovery. Errors: `UnknownPool`, or the new configuration's error.
 - `drain_endpoint` takes an endpoint out of rotation: it takes no new exchanges, finishes the ones in flight, and its idle connections close. It stays draining across reloads while it is in the configuration; a change that removes it ends the drain, so added back it starts fresh (0.8, D-082). `false` when there is no such endpoint.
 - The observer, the connector, and the counters stay across changes. A request in flight finishes on the configuration it started with.
@@ -1060,7 +1062,7 @@ An origin behind a trusted-proxy ingress (serve-net's `Ingress::Proxy`, for one)
 | `fresh_for` | 1 s | a non-idempotent request only reuses a connection used this recently, so the keep-alive close race cannot lose it |
 | `adaptive_concurrency` | off | 0.7, experimental: an adaptive concurrency limit per endpoint below its cap (see below) |
 
-`adaptive_concurrency(true)` gives each endpoint a gradient limit (idea I-5). It grows while recent latency stays within a quarter of the lowest recently seen and shrinks in proportion when latency rises; the last window of every 32 runs at half the limit so the endpoint's queue drains and the floor stays honest. A request past the limit is answered 503 at once (`Breaker`), which does not count against the endpoint's health; the current limit is `EndpointHealth::adaptive_limit`. In the socket sweep (`docs/PERFORMANCE.md`) it kept 95 to 100% of throughput and cut p99 by up to 86% past an endpoint's knee when clients waited after a 503, and cost up to 60% of throughput when clients retried at once. It costs one compare-and-swap to admit and a few relaxed atomics per finished attempt.
+`adaptive_concurrency(true)` gives each endpoint a gradient limit (idea I-5). It grows while recent latency (the time to the response head) stays within a quarter of the lowest recently seen and shrinks in proportion when latency rises; the last window of every 32 runs at half the limit so the endpoint's queue drains and the floor stays honest. A request past the limit is answered 503 at once (`Breaker`), which does not count against the endpoint's health; the current limit is `EndpointHealth::adaptive_limit`. In the socket sweep (`docs/PERFORMANCE.md`) it kept 95 to 100% of throughput and cut p99 by up to 86% past an endpoint's knee when clients waited after a 503, and cost up to 60% of throughput when clients retried at once. It costs one compare-and-swap to admit and a few relaxed atomics per finished attempt.
 
 ### `Cidr`
 
@@ -1197,7 +1199,9 @@ impl Balancer {
     pub fn refresh(&self, health: &HealthTable) -> usize;  // returns the number eligible
     pub fn pick(&self, key: Option<u64>, exclude: &[EndpointId]) -> Option<EndpointId>;
     pub fn started(&self, id: EndpointId);
-    pub fn finished(&self, id: EndpointId, latency_ns: u64);
+    pub fn answered(&self, id: EndpointId, status: u16);   // 0.9.1: what the endpoint answered
+    pub fn is_failing(&self, id: EndpointId) -> bool;      // 0.9.1
+    pub fn finished(&self, id: EndpointId, latency_ns: u64); // time to the response head, 0 for none
     pub fn is_eligible(&self, id: EndpointId) -> bool;
     pub fn active(&self, id: EndpointId) -> u32;
     pub fn latency(&self, id: EndpointId) -> u64;
@@ -1210,9 +1214,11 @@ impl Balancer {
 | `RoundRobin` | a schedule built once: each endpoint appears `weight` times per cycle, its turns spread evenly; picks walk it with one atomic counter |
 | `LeastConnections` | the eligible endpoint with the fewest active exchanges for its weight, compared by cross-multiplying; ties rotate |
 | `PowerOfTwo` | two picks at random by weight; fewer active exchanges wins, then the lower latency estimate |
-| `ConsistentHash` | a Maglev table (at least 65,537 slots, a prime) built from the endpoint addresses, so every node with the same configuration builds the same table; an ineligible endpoint's keys move to the next slots, so the other endpoints keep theirs; with a load bound, an endpoint over `ceil(load_percent x (active + 1) / (100 x eligible))` passes the key on |
+| `ConsistentHash` | a Maglev table (at least 65,537 slots, a prime) built from the endpoint addresses, so every node with the same endpoints builds the same table, in whatever order it lists them; an ineligible endpoint's keys move to the next slots, so the other endpoints keep theirs; with a load bound, an endpoint over `ceil(load_percent x (active + 1) / (100 x eligible))` passes the key on |
 | `Random` | at random by weight |
 | `First` | the first eligible endpoint in order |
+
+`answered` (0.9.1) keeps each endpoint's share of 500 to 599 answers, a moving average with a weight of 1/32. While an endpoint's share is at least 25 points above that of the best eligible endpoint, `LeastConnections` and `PowerOfTwo` give it at most the share of its weight. The other policies do not look at how busy an endpoint is, so nothing changes for them.
 
 The eligible set is the healthy endpoints of the lowest tier that has one. When the healthy share of the pool is below `Outlier::panic_below`, every endpoint that is not draining in the lowest tier is eligible instead. `exclude` (the endpoints a retry already tried) is honoured when another endpoint is eligible.
 

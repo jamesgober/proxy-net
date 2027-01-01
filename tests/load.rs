@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use proxy_net::client::{Connector, Forward, RequestParts, UpstreamIo};
-use proxy_net::core::{ErrorClass, TimeoutKind};
+use proxy_net::core::{BodyFacts, ErrorClass, LimitKind, TimeoutKind};
 use proxy_net::{
-    Balance, Endpoint, EndpointAddr, EndpointHealth, Pool, PoolLimits, Proxy, ProxyBuilder,
+    Balance, Endpoint, EndpointAddr, EndpointHealth, Limits, Pool, PoolLimits, Proxy, ProxyBuilder,
+    ProxyProtocol,
 };
 
 /// What the endpoint on port `80 + i` does: the time to its response head,
@@ -217,5 +218,88 @@ fn test_a_server_that_fails_fast_gets_its_share_at_most() {
         });
         let failed = servers.requests(0);
         assert!(failed * 100 < 800 * 38, "{policy:?}: {failed} of 800");
+        assert!(health(&p, 0).failing);
+        assert!(!health(&p, 1).failing);
     }
+}
+
+#[test]
+fn test_an_exchange_that_ends_during_its_upload_gives_its_places_back() {
+    let servers = Servers::new(&[Server(Duration::ZERO, 200)]);
+    let pool = Pool::new(Vec::<&str>::new())
+        .endpoint(endpoint(0).max_connections(2))
+        .limits(PoolLimits::default().adaptive_concurrency(true));
+    let p = ProxyBuilder::new()
+        .pool("app", pool)
+        .limits(
+            Limits::default()
+                .request_buffer(1024)
+                .max_request_body(4096),
+        )
+        .connector(servers.clone())
+        .build()
+        .expect("build");
+    // More of them than the endpoint has places.
+    for _ in 0..6 {
+        let parts = RequestParts {
+            method: "POST".into(),
+            target: "/".into(),
+            host: b"a.test".as_slice().into(),
+            body: BodyFacts::Chunked,
+            ..RequestParts::default()
+        };
+        let mut f = p.forward(0, parts).expect("route");
+        f.push_body(&[b'x'; 2048], false)
+            .expect("the upload starts");
+        assert_eq!(health(&p, 0).active, 1);
+        let failure = f.push_body(&[b'x'; 4096], false).expect_err("too large");
+        assert_eq!(failure.class, ErrorClass::Limit(LimitKind::RequestBody));
+        drop(f);
+        assert_eq!(health(&p, 0).active, 0);
+    }
+    assert_eq!(get(&p, Duration::ZERO), 200);
+}
+
+#[test]
+fn test_connections_made_another_way_are_not_reused() {
+    let servers = Servers::new(&[Server(Duration::ZERO, 200)]);
+    let p = proxy(pool(1), &servers);
+    let _ = get(&p, Duration::ZERO);
+    let _ = get(&p, Duration::ZERO);
+    assert_eq!(servers.requests(0), 1);
+    let change = |pool: Pool| {
+        p.handle()
+            .reload(
+                ProxyBuilder::new()
+                    .pool("app", pool)
+                    .connector(servers.clone()),
+            )
+            .expect("reload");
+        let _ = get(&p, Duration::ZERO);
+        servers.requests(0)
+    };
+    // The same settings: the connection is kept.
+    assert_eq!(change(pool(1)), 1);
+    // A pool that starts to send the PROXY protocol dials anew.
+    assert_eq!(change(pool(1).proxy_protocol(ProxyProtocol::V1)), 2);
+    let preludes = servers.preludes.lock().expect("lock").clone();
+    assert!(preludes[0].is_empty());
+    assert!(preludes[1].starts_with(b"PROXY"), "{preludes:?}");
+}
+
+#[test]
+fn test_a_live_change_of_the_connection_cap_applies_to_an_endpoint_that_stays() {
+    let servers = Servers::new(&[Server(Duration::ZERO, 200)]);
+    let limits = PoolLimits::default().max_pending(0);
+    let p = proxy(pool(1).limits(limits), &servers);
+    p.handle()
+        .set_endpoints("app", &[endpoint(0).max_connections(1)])
+        .expect("change");
+    let mut first = request(&p, "GET");
+    first.push_body(b"", true).expect("request");
+    let _ = first.response().expect("response");
+    let mut second = request(&p, "GET");
+    second.push_body(b"", true).expect("request");
+    let failure = second.response().expect_err("no place");
+    assert_eq!(failure.class, ErrorClass::Breaker);
 }

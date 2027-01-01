@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.9.0`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
+> status means. Version `0.9.1`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.
@@ -337,6 +337,14 @@ What an operator sees:
   failures, and statuses listed in `Retry::on_status`, count against an
   endpoint. 503s the proxy writes itself (`NoEndpoint`, `Breaker`), limit
   refusals, and client errors do not.
+- **Fast errors.** A 500 is an answer, so it does not count against an
+  endpoint unless `Retry::on_status` lists it. But an endpoint that fails at
+  once always looks idle, and least connections and power of two choices would
+  send it most of the traffic. While its share of 500 to 599 answers is at
+  least 25 points above the best endpoint's, they give it at most the share of
+  its weight, as round robin would (0.9.1, D-095). It is not taken out: for
+  that, list the status in `on_status` or add an active check. Watch
+  `EndpointHealth::failing`.
 - **Active checks.** `rise` successes in a row make an endpoint healthy, `fall`
   failures unhealthy. In a pool with an active check, an endpoint whose health
   is not known yet takes no traffic, except under the panic threshold.
@@ -391,6 +399,13 @@ What is kept across a change (D-044 to D-047):
 - An endpoint present before and after (same pool name, same address) keeps
   its health, its pooled connections, and its slow-start ramp. A reload does
   not re-admit an ejected endpoint or drop warm connections.
+- It also keeps what was measured on it: active requests, latency, and the
+  adaptive limit. Requests still running on the old configuration stay
+  counted, here and in the pool's retry budget (0.9.1, D-094).
+- A new `max_connections` applies to it at once. Connections above a lower
+  cap close as their requests end (0.9.1).
+- Pooled connections are used again only while the pool's TLS and PROXY
+  protocol settings are the ones they were made with (0.9.1).
 - A new endpoint in a running pool starts a slow-start ramp when the pool has
   one.
 - An endpoint that is gone takes nothing new; requests already on it finish on
@@ -458,7 +473,8 @@ list (feature `client`):
 - `StaticDiscovery::new(endpoints)`: a fixed set.
 - `DnsDiscovery::new(host, port, refresh)`: every address the name resolves to
   through the system resolver, one endpoint each, asked again every `refresh`
-  (clamped to 1 s to 1 h).
+  (clamped to 1 s to 1 h). They are kept in the order of their addresses, so
+  a resolver that rotates its answers changes nothing (0.9.1).
 - Your own type implementing `Discovery`. `refresh_every` returning `None`
   means it is asked at build and reload only.
 
@@ -644,8 +660,9 @@ across reloads.
 endpoint, its `state` (`Unknown`, `Healthy`, `Unhealthy`, `Ejected`,
 `Draining`), whether the balancer may pick it now (`eligible`), exchanges in
 flight (`active`), open and idle connections (`open`, `idle`), its latency
-estimate (`latency_ns`), its slow-start share (`ramp`), and its adaptive
-limit when on (`adaptive_limit`). It is read without locks except the
+estimate (`latency_ns`), its slow-start share (`ramp`), its adaptive
+limit when on (`adaptive_limit`), and whether it answers far more server
+errors than the others (`failing`, 0.9.1). It is read without locks except the
 connection counts (one short lock per endpoint). `is_eligible(pool, id)`
 answers for one endpoint.
 
@@ -681,7 +698,8 @@ reporting copies nothing; an observer that keeps them copies what it keeps.
 
 `PoolLimits::adaptive_concurrency(true)` (experimental, off by default) gives
 each endpoint a gradient concurrency limit below its cap (idea I-5). It grows
-while recent latency stays within a quarter of the lowest recently seen and
+while recent latency (the time to the response head, so a client that reads
+slowly does not count) stays within a quarter of the lowest recently seen and
 shrinks in proportion when latency rises; the last window of every 32 runs at
 half the limit, so the endpoint's queue drains and the floor stays honest. A
 request past the limit is answered 503 at once (`Breaker`, with

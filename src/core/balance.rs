@@ -6,6 +6,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, update_u32, update_u64};
@@ -23,12 +24,31 @@ const SKIP_KEY: [u64; 2] = [0x7072_6f78_792d_6e65, 0x742d_736b_6970_2d31];
 /// The key for request hash keys (header, cookie, path, client address).
 const REQUEST_KEY: [u64; 2] = [0, 0];
 
+/// What is measured on an endpoint. Shared with the balancer that replaces
+/// this one in a live change, so the requests still running on the old
+/// configuration stay counted.
+#[derive(Default)]
+struct Load {
+    active: AtomicU32,
+    /// Time to the response head in nanoseconds (EWMA with a weight of 1/8).
+    ewma: AtomicU64,
+    /// The share of answers that are server errors, out of `ERROR_ONE` (EWMA
+    /// with a weight of 1/32).
+    errors: AtomicU32,
+    /// The share is far above the best endpoint's.
+    failing: AtomicBool,
+}
+
+/// A share of server errors of one.
+const ERROR_ONE: u32 = 1 << 20;
+/// How far above the best endpoint's share counts as failing: a quarter of
+/// all answers.
+const ERROR_GAP: u32 = ERROR_ONE / 4;
+
 struct Member {
     weight: u64,
     tier: u8,
-    active: AtomicU32,
-    /// Latency estimate in nanoseconds (EWMA with a weight of 1/8).
-    ewma: AtomicU64,
+    load: Arc<Load>,
     eligible: AtomicBool,
     /// Share of the weight in percent (slow start), 100 when ramped up.
     ramp: AtomicU32,
@@ -76,7 +96,9 @@ pub struct Balancer {
     policy: Policy,
     counter: AtomicU64,
     seed: u64,
-    total_active: AtomicU64,
+    /// Shared as `Load` is; it counts endpoints a live change removed until
+    /// their last request ends.
+    total_active: Arc<AtomicU64>,
     eligible_count: AtomicU32,
     panic_below: u32,
     request_key: [u64; 2],
@@ -154,6 +176,8 @@ fn is_prime(n: usize) -> bool {
 /// The Maglev lookup table (Eisenbud et al., NSDI 2016) for endpoints named
 /// `names` with weights `weights`: each endpoint fills the slots of its own
 /// permutation in turn, `weight` slots per round, until the table is full.
+/// The turns go by name, so every node builds the same table whatever order
+/// it lists the endpoints in.
 fn maglev(names: &[Vec<u8>], weights: &[u64]) -> Box<[u16]> {
     let n = names.len();
     if n == 0 {
@@ -172,11 +196,13 @@ fn maglev(names: &[Vec<u8>], weights: &[u64]) -> Box<[u16]> {
             (offset, skip)
         })
         .collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|a, b| names[*a].cmp(&names[*b]));
     let mut next = alloc::vec![0usize; n];
     let mut table = alloc::vec![u16::MAX; m];
     let mut filled = 0;
     'fill: loop {
-        for i in 0..n {
+        for &i in &order {
             for _ in 0..w[i] {
                 let (offset, skip) = perms[i];
                 let mut c = (offset + next[i] * skip) % m;
@@ -218,8 +244,7 @@ impl Balancer {
             .map(|e| Member {
                 weight: u64::from(e.weight_value()),
                 tier: e.tier_value(),
-                active: AtomicU32::new(0),
-                ewma: AtomicU64::new(0),
+                load: Arc::default(),
                 eligible: AtomicBool::new(false),
                 ramp: AtomicU32::new(100),
                 ramp_since: AtomicU64::new(0),
@@ -253,7 +278,7 @@ impl Balancer {
             policy,
             counter: AtomicU64::new(0),
             seed: hash_key([1, 2], pool.name().as_bytes()),
-            total_active: AtomicU64::new(0),
+            total_active: Arc::default(),
             eligible_count: AtomicU32::new(0),
             panic_below: u32::from(pool.outlier().panic_below_value()),
             request_key: [
@@ -399,11 +424,24 @@ impl Balancer {
         running
     }
 
-    /// Carries the ramp of endpoint `from` of `old` to endpoint `id` (a
-    /// reload that keeps the endpoint keeps its ramp).
+    /// Continues the pool of `old` in a live change: its total of active
+    /// requests, and its place in the rotation.
     #[cfg(feature = "client")]
-    pub(crate) fn adopt_ramp(&self, id: EndpointId, old: &Balancer, from: EndpointId) {
-        if let (Some(m), Some(o)) = (self.members.get(id.index()), old.members.get(from.index())) {
+    pub(crate) fn adopt_pool(&mut self, old: &Balancer) {
+        self.total_active = Arc::clone(&old.total_active);
+        self.counter
+            .store(old.counter.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// Continues endpoint `from` of `old` as endpoint `id` in a live change:
+    /// its active requests, its latency, and its ramp.
+    #[cfg(feature = "client")]
+    pub(crate) fn adopt(&mut self, id: EndpointId, old: &Balancer, from: EndpointId) {
+        if let (Some(m), Some(o)) = (
+            self.members.get_mut(id.index()),
+            old.members.get(from.index()),
+        ) {
+            m.load = Arc::clone(&o.load);
             m.ramp
                 .store(o.ramp.load(Ordering::Acquire), Ordering::Release);
             m.ramp_since
@@ -429,18 +467,23 @@ impl Balancer {
             Policy::RoundRobin { schedule } => self.round_robin(schedule, ok),
             Policy::LeastConnections => {
                 let start = (self.next() % n as u64) as usize;
-                let mut best: Option<usize> = None;
-                for k in 0..n {
-                    let i = (start + k) % n;
-                    if !ok(i) {
-                        continue;
+                let least = |ok: &dyn Fn(usize) -> bool| {
+                    let mut best: Option<usize> = None;
+                    for k in 0..n {
+                        let i = (start + k) % n;
+                        if !ok(i) {
+                            continue;
+                        }
+                        best = match best {
+                            Some(b) if !self.fewer(i, b) => Some(b),
+                            _ => Some(i),
+                        };
                     }
-                    best = match best {
-                        Some(b) if !self.fewer(i, b) => Some(b),
-                        _ => Some(i),
-                    };
-                }
-                best.and_then(id)
+                    best
+                };
+                least(&|i| ok(i) && self.fair_turn(i))
+                    .or_else(|| least(ok))
+                    .and_then(id)
             }
             Policy::PowerOfTwo { prefix } => {
                 let r = mix(self.seed ^ self.next());
@@ -450,14 +493,23 @@ impl Balancer {
                     (true, true) => {
                         let ma = &self.members[a];
                         let mb = &self.members[b];
+                        // Sampled in two places, a failing endpoint would
+                        // take twice its share: half of the mixed pairs go
+                        // to the other one.
+                        let failing = ma.load.failing.load(Ordering::Relaxed);
+                        if failing != mb.load.failing.load(Ordering::Relaxed)
+                            && mix(self.seed ^ self.next()) & 1 == 0
+                        {
+                            return id(if failing { b } else { a });
+                        }
                         let (aa, ab) = (
-                            ma.active.load(Ordering::Relaxed),
-                            mb.active.load(Ordering::Relaxed),
+                            ma.load.active.load(Ordering::Relaxed),
+                            mb.load.active.load(Ordering::Relaxed),
                         );
                         let pick_b = ab < aa
                             || (ab == aa
-                                && mb.ewma.load(Ordering::Relaxed)
-                                    < ma.ewma.load(Ordering::Relaxed));
+                                && mb.load.ewma.load(Ordering::Relaxed)
+                                    < ma.load.ewma.load(Ordering::Relaxed));
                         id(if pick_b { b } else { a })
                     }
                     (true, false) => id(a),
@@ -481,14 +533,89 @@ impl Balancer {
         }
     }
 
+    /// True when `i` may compete for this turn. An endpoint that answers
+    /// server errors finishes sooner than one that does the work, so it looks
+    /// idle and would draw the pool's traffic; while it fails, it competes
+    /// only for the turns its weight gives it.
+    fn fair_turn(&self, i: usize) -> bool {
+        if !self.members[i].load.failing.load(Ordering::Relaxed) {
+            return true;
+        }
+        let total: u64 = self
+            .members
+            .iter()
+            .filter(|m| m.eligible.load(Ordering::Relaxed))
+            .map(|m| m.weight)
+            .sum();
+        mix(self.seed ^ self.next()) % total.max(1) < self.members[i].weight
+    }
+
+    /// Endpoint `id` answered with `status`. When its share of server errors
+    /// (500 to 599) is at least 25 points above that of the best eligible
+    /// endpoint, least connections and power of two choices give it at most
+    /// the share of its weight, as round robin would (0.9.1).
+    ///
+    /// ```
+    /// use proxy_net::core::{Balancer, EndpointId, HealthTable};
+    /// use proxy_net::{Balance, Pool, ProxyBuilder};
+    /// let pool = Pool::new(["10.0.0.1:80", "10.0.0.2:80"]).balance(Balance::LeastConnections);
+    /// let config = ProxyBuilder::new().pool("app", pool).config()?;
+    /// let pool = config.pool("app").expect("pool");
+    /// let balancer = Balancer::new(pool);
+    /// balancer.refresh(&HealthTable::new(pool));
+    /// for _ in 0..20 {
+    ///     balancer.answered(EndpointId(0), 500);
+    ///     balancer.answered(EndpointId(1), 200);
+    /// }
+    /// assert!(balancer.is_failing(EndpointId(0)));
+    /// # Ok::<(), proxy_net::ConfigError>(())
+    /// ```
+    pub fn answered(&self, id: EndpointId, status: u16) {
+        let Some(m) = self.members.get(id.index()) else {
+            return;
+        };
+        let error = (500..600).contains(&status);
+        if !error && m.load.errors.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let _ = update_u32(&m.load.errors, |e| {
+            Some(if error {
+                e + (ERROR_ONE - e) / 32
+            } else if e < 1024 {
+                0
+            } else {
+                e - e / 32
+            })
+        });
+        let best = self
+            .members
+            .iter()
+            .filter(|m| m.eligible.load(Ordering::Relaxed))
+            .map(|m| m.load.errors.load(Ordering::Relaxed))
+            .min()
+            .unwrap_or(0);
+        let share = m.load.errors.load(Ordering::Relaxed);
+        m.load
+            .failing
+            .store(share >= best.saturating_add(ERROR_GAP), Ordering::Relaxed);
+    }
+
+    /// True while `id` answers far more server errors than the best endpoint
+    /// of the pool; see [`answered`](Balancer::answered).
+    pub fn is_failing(&self, id: EndpointId) -> bool {
+        self.members
+            .get(id.index())
+            .is_some_and(|m| m.load.failing.load(Ordering::Relaxed))
+    }
+
     /// True when `a` has fewer active requests for its weight (scaled by its
     /// slow-start share) than `b`.
     fn fewer(&self, a: usize, b: usize) -> bool {
         let (ma, mb) = (&self.members[a], &self.members[b]);
         let wa = ma.weight * u64::from(ma.ramp.load(Ordering::Relaxed));
         let wb = mb.weight * u64::from(mb.ramp.load(Ordering::Relaxed));
-        u64::from(ma.active.load(Ordering::Relaxed)) * wb
-            < u64::from(mb.active.load(Ordering::Relaxed)) * wa
+        u64::from(ma.load.active.load(Ordering::Relaxed)) * wb
+            < u64::from(mb.load.active.load(Ordering::Relaxed)) * wa
     }
 
     fn round_robin(&self, schedule: &[u16], ok: &dyn Fn(usize) -> bool) -> Option<EndpointId> {
@@ -541,7 +668,7 @@ impl Balancer {
             if !ok(i) {
                 continue;
             }
-            if u64::from(self.members[i].active.load(Ordering::Relaxed)) < capacity {
+            if u64::from(self.members[i].load.active.load(Ordering::Relaxed)) < capacity {
                 return Some(EndpointId(i as u16));
             }
             let _ = fallback.get_or_insert(i);
@@ -552,7 +679,7 @@ impl Balancer {
     /// An exchange started on `id`.
     pub fn started(&self, id: EndpointId) {
         if let Some(m) = self.members.get(id.index()) {
-            let _ = m.active.fetch_add(1, Ordering::AcqRel);
+            let _ = m.load.active.fetch_add(1, Ordering::AcqRel);
             let _ = self.total_active.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -561,10 +688,10 @@ impl Balancer {
     /// or 0 when there was none) updates its latency estimate.
     pub fn finished(&self, id: EndpointId, latency_ns: u64) {
         if let Some(m) = self.members.get(id.index()) {
-            let _ = update_u32(&m.active, |a| a.checked_sub(1));
+            let _ = update_u32(&m.load.active, |a| a.checked_sub(1));
             let _ = update_u64(&self.total_active, |a| a.checked_sub(1));
             if latency_ns > 0 {
-                let _ = update_u64(&m.ewma, |old| {
+                let _ = update_u64(&m.load.ewma, |old| {
                     Some(if old == 0 {
                         latency_ns
                     } else {
@@ -581,14 +708,14 @@ impl Balancer {
     pub fn active(&self, id: EndpointId) -> u32 {
         self.members
             .get(id.index())
-            .map_or(0, |m| m.active.load(Ordering::Acquire))
+            .map_or(0, |m| m.load.active.load(Ordering::Acquire))
     }
 
     /// The latency estimate of `id`, in nanoseconds (0 before any).
     pub fn latency(&self, id: EndpointId) -> u64 {
         self.members
             .get(id.index())
-            .map_or(0, |m| m.ewma.load(Ordering::Acquire))
+            .map_or(0, |m| m.load.ewma.load(Ordering::Acquire))
     }
 
     /// The number of eligible endpoints.
@@ -723,6 +850,108 @@ mod tests {
         assert_eq!(b.active(EndpointId(9)), 0);
         b.started(EndpointId(9));
         b.finished(EndpointId(9), 5);
+    }
+
+    /// A server that answers 500 at once beside three that work for 50 ms:
+    /// its share of 1,000 requests a second over 20 s.
+    fn failing_share(policy: Balance, all: bool) -> f64 {
+        let p = pool_of(Pool::new(addrs(4)).balance(policy));
+        let (b, _) = ready(&p);
+        // (end, endpoint, status), in milliseconds.
+        let mut running: Vec<(u64, EndpointId, u16)> = Vec::new();
+        let mut got = [0u32; 4];
+        for t in 0..20_000u64 {
+            running.retain(|&(end, id, status)| {
+                if end <= t {
+                    b.answered(id, status);
+                    b.finished(id, 1_000);
+                }
+                end > t
+            });
+            let id = b.pick(None, &[]).expect("pick");
+            b.started(id);
+            got[id.index()] += 1;
+            let bad = all || id.0 == 0;
+            running.push(if bad {
+                (t + 1, id, 500)
+            } else {
+                (t + 50, id, 200)
+            });
+        }
+        f64::from(got[0]) / 20_000.0
+    }
+
+    #[test]
+    fn test_a_server_that_fails_fast_does_not_draw_the_traffic() {
+        for policy in [Balance::LeastConnections, Balance::PowerOfTwo] {
+            let share = failing_share(policy.clone(), false);
+            // Its weight's share, and not starved: it has to show that it
+            // works again.
+            assert!((0.15..=0.27).contains(&share), "{policy:?}: {share}");
+            // Errors everywhere say nothing about one endpoint.
+            let share = failing_share(policy.clone(), true);
+            assert!((0.2..=0.3).contains(&share), "{policy:?}: {share}");
+        }
+    }
+
+    #[test]
+    fn test_an_endpoint_that_works_again_stops_failing() {
+        let p = pool_of(Pool::new(addrs(2)).balance(Balance::LeastConnections));
+        let (b, _) = ready(&p);
+        for _ in 0..200 {
+            b.answered(EndpointId(0), 503);
+        }
+        assert!(b.is_failing(EndpointId(0)));
+        // A retry that has no other endpoint left still gets it.
+        for _ in 0..50 {
+            assert_eq!(b.pick(None, &[EndpointId(1)]), Some(EndpointId(0)));
+        }
+        for _ in 0..50 {
+            b.answered(EndpointId(0), 200);
+        }
+        assert!(!b.is_failing(EndpointId(0)));
+        b.answered(EndpointId(9), 500);
+        assert!(!b.is_failing(EndpointId(9)));
+    }
+
+    #[test]
+    fn test_the_hash_table_does_not_depend_on_the_order_of_endpoints() {
+        let names: Vec<Vec<u8>> = addrs(50).into_iter().map(|s| s.into_bytes()).collect();
+        let weights: Vec<u64> = (0..50).map(|i| 1 + i % 3).collect();
+        let a = maglev(&names, &weights);
+        let (mut names_b, mut weights_b) = (names.clone(), weights);
+        names_b.reverse();
+        weights_b.reverse();
+        let b = maglev(&names_b, &weights_b);
+        let differ = a
+            .iter()
+            .zip(b.iter())
+            .filter(|(x, y)| names[usize::from(**x)] != names_b[usize::from(**y)])
+            .count();
+        assert_eq!(differ, 0);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_a_live_change_keeps_the_load_of_endpoints_that_stay() {
+        let old = pool_of(Pool::new(addrs(3)).balance(Balance::LeastConnections));
+        let (a, _) = ready(&old);
+        let kept = EndpointId(2);
+        a.started(kept);
+        a.started(EndpointId(0));
+        a.finished(kept, 5_000);
+        a.started(kept);
+        let new = pool_of(Pool::new([addrs(3)[2].clone()]).balance(Balance::LeastConnections));
+        let mut b = Balancer::new(&new);
+        b.adopt_pool(&a);
+        b.adopt(EndpointId(0), &a, kept);
+        assert_eq!(b.active(EndpointId(0)), 1);
+        assert_eq!(b.latency(EndpointId(0)), 5_000);
+        // The request that started before the change ends on the old one.
+        a.finished(kept, 0);
+        a.finished(EndpointId(0), 0);
+        assert_eq!(b.active(EndpointId(0)), 0);
+        assert_eq!(b.total_active.load(Ordering::Relaxed), 0);
     }
 
     #[test]

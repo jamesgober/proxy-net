@@ -12,6 +12,7 @@ use std::vec::Vec;
 use super::connector::Connector;
 use super::pool::EndpointConns;
 use crate::config::{Config, ProxyBuilder};
+use crate::core::adaptive::GradientLimit;
 use crate::core::{
     Balancer, EndpointId, EndpointState, HealthTable, RetryBudget, Tick, Transition,
 };
@@ -26,7 +27,11 @@ pub(crate) struct PoolRuntime {
     pub conns: Box<[Arc<EndpointConns>]>,
     pub connector: Arc<dyn Connector>,
     /// Per endpoint, the adaptive concurrency limit when the pool has one.
-    pub adaptive: Option<Box<[crate::core::adaptive::GradientLimit]>>,
+    pub adaptive: Option<Box<[Arc<GradientLimit>]>>,
+    /// Counts the changes of how connections are made (TLS, the PROXY
+    /// protocol, the check of names). A pooled connection made another way
+    /// is not reused.
+    pub transport: u32,
     /// The pool's TLS settings as a connector, for the WebSocket bridge,
     /// which drives its own sockets.
     #[cfg(all(feature = "tls", feature = "ws"))]
@@ -117,9 +122,16 @@ fn tcp_for(pool: &crate::pool::PoolConfig) -> super::connector::TcpConnector {
     }
 }
 
+/// The least and most an endpoint's adaptive limit may be.
+fn adaptive_bounds(e: &crate::Endpoint) -> (u32, u32) {
+    let cap = e.max_connections_value().max(1);
+    (cap.min(4), cap)
+}
+
 impl Runtime {
     /// The running state of `config`. Endpoints also in `previous` (same pool
-    /// name, same address) keep their health and their pooled connections.
+    /// name, same address) keep their health, their counts and estimates, and
+    /// their pooled connections.
     pub(crate) fn new(
         config: Config,
         custom: Option<&Arc<dyn Connector>>,
@@ -135,7 +147,7 @@ impl Runtime {
                 .unwrap_or(u64::MAX),
         );
         for p in config.pools() {
-            let balancer = Balancer::with_key(p, config.hash_key());
+            let mut balancer = Balancer::with_key(p, config.hash_key());
             let health = HealthTable::new(p);
             let old = previous.and_then(|r| {
                 r.config
@@ -144,6 +156,21 @@ impl Runtime {
                     .position(|q| q.name() == p.name())
                     .map(|i| (r, i))
             });
+            let mut budget = RetryBudget::new(p.retry());
+            let mut transport = 0;
+            if let Some((r, i)) = old {
+                balancer.adopt_pool(&r.pools[i].balancer);
+                budget.adopt(&r.pools[i].budget);
+                let q = &r.config.pools()[i];
+                let same = q.tls() == p.tls()
+                    && q.proxy_protocol() == p.proxy_protocol()
+                    && q.guards_names() == p.guards_names();
+                transport = r.pools[i].transport.wrapping_add(u32::from(!same));
+            }
+            let mut limits = p
+                .limits()
+                .adaptive_concurrency_value()
+                .then(|| Vec::with_capacity(p.endpoints().len()));
             let mut conns = Vec::with_capacity(p.endpoints().len());
             for (j, e) in p.endpoints().iter().enumerate() {
                 let carried = old.and_then(|(r, i)| {
@@ -156,42 +183,49 @@ impl Runtime {
                         &r.pools[i].health,
                         EndpointId(k as u16),
                     );
-                    balancer.adopt_ramp(
+                    balancer.adopt(
                         EndpointId(j as u16),
                         &r.pools[i].balancer,
                         EndpointId(k as u16),
                     );
-                    Some(Arc::clone(&r.pools[i].conns[k]))
+                    let limit = r.pools[i]
+                        .adaptive
+                        .as_ref()
+                        .and_then(|a| a.get(k))
+                        .map(Arc::clone);
+                    Some((Arc::clone(&r.pools[i].conns[k]), limit))
                 });
                 // An endpoint a live change adds to a running pool ramps up
                 // like one that comes back.
                 if carried.is_none() && old.is_some() && !p.slow_start().is_zero() {
                     balancer.start_ramp(EndpointId(j as u16), now);
                 }
-                conns
-                    .push(carried.unwrap_or_else(|| {
-                        Arc::new(EndpointConns::new(e.max_connections_value()))
-                    }));
+                let (kept, limit) = match carried {
+                    Some((c, l)) => (Some(c), l),
+                    None => (None, None),
+                };
+                if let Some(limits) = &mut limits {
+                    let (min, max) = adaptive_bounds(e);
+                    limits
+                        .push(limit.unwrap_or_else(|| {
+                            Arc::new(GradientLimit::new(max.min(32), min, max))
+                        }));
+                }
+                conns.push(
+                    kept.unwrap_or_else(|| Arc::new(EndpointConns::new(e.max_connections_value()))),
+                );
             }
             let _ = balancer.refresh(&health);
             #[cfg(all(feature = "tls", feature = "ws"))]
             let (connector, tls) = connector_for(p, custom)?;
             #[cfg(not(all(feature = "tls", feature = "ws")))]
             let (connector, _) = connector_for(p, custom)?;
-            let adaptive = p.limits().adaptive_concurrency_value().then(|| {
-                p.endpoints()
-                    .iter()
-                    .map(|e| {
-                        let cap = e.max_connections_value().max(1);
-                        crate::core::adaptive::GradientLimit::new(cap.min(32), cap.min(4), cap)
-                    })
-                    .collect()
-            });
             pools.push(PoolRuntime {
-                adaptive,
+                adaptive: limits.map(Vec::into_boxed_slice),
+                transport,
                 balancer,
                 health,
-                budget: RetryBudget::new(p.retry()),
+                budget,
                 conns: conns.into_boxed_slice(),
                 connector,
                 #[cfg(all(feature = "tls", feature = "ws"))]
@@ -211,6 +245,23 @@ impl Runtime {
             listener,
             generation: previous.map_or(1, |r| r.generation.wrapping_add(1).max(1)),
         })
+    }
+
+    /// Gives the connections and limits carried over from the runtime before
+    /// this one the caps of this configuration. Called once it is certain
+    /// that this one takes over.
+    fn apply_caps(&self) {
+        for (cfg, p) in self.config.pools().iter().zip(self.pools.iter()) {
+            for (i, e) in cfg.endpoints().iter().enumerate() {
+                if let Some(c) = p.conns.get(i) {
+                    c.set_max(e.max_connections_value());
+                }
+                if let Some(l) = p.adaptive.as_ref().and_then(|a| a.get(i)) {
+                    let (min, max) = adaptive_bounds(e);
+                    l.set_bounds(min, max);
+                }
+            }
+        }
     }
 
     /// Now as the core's time.
@@ -351,6 +402,7 @@ impl Shared {
             Some(&old),
             self.listener.get().copied(),
         )?;
+        next.apply_caps();
         // A drain lasts while the endpoint is configured: one the new
         // configuration no longer has is forgotten, so adding it back later
         // starts it fresh (D-082).

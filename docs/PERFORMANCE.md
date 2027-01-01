@@ -15,12 +15,12 @@
 <br>
 
 > What proxy-net costs, how it was measured, and how it compares with other
-> proxies. Version `0.7.0`. Every number here comes from a benchmark or test
+> proxies. Version `0.9.1`. Every number here comes from a benchmark or test
 > in this repository; how to run each one is below its table.
 
 ## Against other proxies
 
-nginx, HAProxy, and Envoy in front of the same origin as proxy-net, under the
+nginx, HAProxy, Pingora, and Envoy in front of the same origin as proxy-net, under the
 same load, on one hosted Linux runner (4 CPUs, Ubuntu). Each row is 10 seconds
 after a 1-second warm-up. The load generator keeps that many keep-alive
 connections, each sending a `GET` and reading the whole response before the
@@ -30,39 +30,44 @@ that machine and say little about any one of them alone.
 
 | target | requests/s | p50 | p99 | p99.9 |
 |---|---:|---:|---:|---:|
-| direct, 1 conn | 101,389 | 6 us | 33 us | 44 us |
-| proxy-net, 1 conn | 19,657 | 48 us | 84 us | 158 us |
-| nginx, 1 conn | 19,689 | 45 us | 82 us | 109 us |
-| HAProxy, 1 conn | 24,390 | 25 us | 83 us | 90 us |
-| Envoy, 1 conn | 15,123 | 65 us | 119 us | 135 us |
-| direct, 16 conn | 449,693 | 31 us | 73 us | 251 us |
-| proxy-net, 16 conn | 107,750 | 142 us | 310 us | 768 us |
-| nginx, 16 conn | 164,405 | 92 us | 213 us | 558 us |
-| HAProxy, 16 conn | 144,205 | 105 us | 225 us | 685 us |
-| Envoy, 16 conn | 56,298 | 255 us | 534 us | 611 us |
-| direct, 64 conn | 400,811 | 158 us | 296 us | 499 us |
-| proxy-net, 64 conn | 96,336 | 615 us | 1.73 ms | 4.43 ms |
-| nginx, 64 conn | 166,517 | 353 us | 1.06 ms | 2.76 ms |
-| HAProxy, 64 conn | 147,465 | 409 us | 976 us | 1.83 ms |
-| Envoy, 64 conn | 62,274 | 908 us | 1.77 ms | 2.50 ms |
+| direct, 1 conn | 37,658 | 25 us | 42 us | 55 us |
+| proxy-net, 1 conn | 14,495 | 65 us | 103 us | 315 us |
+| nginx, 1 conn | 15,434 | 61 us | 97 us | 213 us |
+| HAProxy, 1 conn | 14,795 | 63 us | 99 us | 118 us |
+| Pingora, 1 conn | 12,011 | 81 us | 114 us | 130 us |
+| Envoy, 1 conn | 7,191 | 139 us | 182 us | 233 us |
+| direct, 16 conn | 231,317 | 61 us | 136 us | 378 us |
+| proxy-net, 16 conn | 67,895 | 226 us | 494 us | 1.28 ms |
+| nginx, 16 conn | 92,288 | 165 us | 388 us | 892 us |
+| HAProxy, 16 conn | 83,192 | 178 us | 485 us | 1.22 ms |
+| Pingora, 16 conn | 47,789 | 316 us | 829 us | 1.55 ms |
+| Envoy, 16 conn | 33,165 | 526 us | 836 us | 955 us |
+| direct, 64 conn | 215,105 | 290 us | 565 us | 1.31 ms |
+| proxy-net, 64 conn | 64,750 | 917 us | 2.50 ms | 5.11 ms |
+| nginx, 64 conn | 92,106 | 663 us | 1.63 ms | 2.62 ms |
+| HAProxy, 64 conn | 86,599 | 709 us | 1.55 ms | 2.36 ms |
+| Pingora, 64 conn | 48,018 | 1.31 ms | 2.35 ms | 3.21 ms |
+| Envoy, 64 conn | 33,705 | 1.82 ms | 3.10 ms | 4.82 ms |
 
-No request failed on any target. A second run of the same code, on a runner
-about three times slower (31,077 requests per second direct on one
-connection), put proxy-net at 94% of nginx on one connection and 80% and 75%
-at 16 and 64 connections, and at about twice Envoy throughout. Pingora is
-set up by the same workflow and joins the table once its build passes there.
+No request failed on any target. This is proxy-net 0.9.0 on 2027-01-01, with
+nginx 1.28.3, HAProxy 3.2.25, Pingora 0.9 (a minimal proxy on its library,
+`benches/compare/pingora`), and Envoy 1.31. Hosted runners differ a lot from
+one run to the next: on a faster one, 0.7.0 served 65% of nginx at 16
+connections and 58% at 64. Compare rows within one table only.
 
 What the table says:
 
-- **One connection:** proxy-net is level with nginx (48 us against 45 us at
-  p50); HAProxy is faster, Envoy slower.
-- **Under concurrency** proxy-net serves about 65% of nginx and 73% of
-  HAProxy, and 1.5 to 1.9 times Envoy. Its p99 at 64 connections is near
-  Envoy's and above nginx's.
+- **One connection:** proxy-net, nginx, and HAProxy are within 6% of each
+  other; Pingora and Envoy are slower.
+- **Under concurrency** proxy-net serves 74% of nginx at 16 connections and
+  70% at 64, 82% and 75% of HAProxy, about 1.4 times Pingora, and about twice
+  Envoy. Its p99 at 64 connections is above nginx's, HAProxy's, and Pingora's,
+  and its p99.9 is the highest of the five.
 - **Why:** proxy-net runs one blocking thread per client connection (D-005),
   so with 64 connections on 4 CPUs it is switching threads where nginx and
-  HAProxy run one event loop per CPU. The reactor path is the change that
-  closes this, and it waits on serve-net and net-io (PLAN G-1, G-11, D-065).
+  HAProxy run one event loop per CPU. Running on an event loop is the change
+  that closes this. serve-net is ready for it; it waits on outgoing
+  connections on net-io's loop (PLAN G-11).
 
 The workflow is `.github/workflows/bench.yml`; it runs on changes to
 `benches/` and by hand. Locally, with the proxies installed:
@@ -224,5 +229,5 @@ sends `Retry-After: 1` with it).
 | Target | Now |
 |---|---|
 | Route match under 50 ns for 32 routes, no allocation | 39 ns, none |
-| Added latency under 30 us at p50 for a small kept-alive request | 25 us on the Windows desktop; 42 us on the 4-CPU Linux runner (nginx adds 39 us there, HAProxy 19 us) |
+| Added latency under 30 us at p50 for a small kept-alive request | 25 us on the Windows desktop; 40 us on the 4-CPU Linux runner (nginx adds 36 us there, HAProxy 38 us) |
 | Memory under 20 KiB per active exchange | 15.3 KiB with `Inbound::read_buffer(4096)`; 27.3 KiB with the default 16 KiB reads (below) |

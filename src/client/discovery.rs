@@ -3,7 +3,7 @@
 
 use std::boxed::Box;
 use std::fmt;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 use std::vec::Vec;
@@ -85,7 +85,9 @@ impl Discovery for StaticDiscovery {
 }
 
 /// Every address a host name resolves to (the system resolver), one
-/// endpoint each, asked again every `refresh` (clamped to 1 s to 1 h).
+/// endpoint each, asked again every `refresh` (clamped to 1 s to 1 h). The
+/// endpoints are in the order of their addresses, IPv4 before IPv6, whatever
+/// order the resolver gives them in.
 ///
 /// ```no_run
 /// use std::time::Duration;
@@ -111,18 +113,24 @@ impl DnsDiscovery {
     }
 }
 
+/// One endpoint for each address, in the order of the addresses: a resolver
+/// that rotates its answers does not change the pool at every refresh.
+fn ordered(addrs: impl Iterator<Item = SocketAddr>) -> Vec<Endpoint> {
+    let mut addrs: Vec<SocketAddr> = addrs.collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    addrs
+        .into_iter()
+        .map(|a| Endpoint::new(EndpointAddr::Ip(a)))
+        .collect()
+}
+
 impl Discovery for DnsDiscovery {
     fn endpoints(&self) -> Result<Vec<Endpoint>, DiscoveryError> {
         let addrs = (&*self.host, self.port)
             .to_socket_addrs()
             .map_err(|e| DiscoveryError::new(&format!("resolving {}: {e}", self.host)))?;
-        let mut out: Vec<Endpoint> = Vec::new();
-        for a in addrs {
-            let e = Endpoint::new(EndpointAddr::Ip(a));
-            if !out.iter().any(|x| x.addr() == e.addr()) {
-                out.push(e);
-            }
-        }
+        let out = ordered(addrs);
         if out.is_empty() {
             return Err(DiscoveryError::new(&format!(
                 "{} resolved to nothing",
@@ -249,6 +257,25 @@ mod tests {
         assert_eq!(allowed(eps, &allow).len(), 1);
         let fine = vec![Endpoint::parse("10.0.0.1:80").expect("e")];
         assert_eq!(allowed(fine, &[]).len(), 1);
+    }
+
+    #[test]
+    fn test_rotated_answers_give_the_same_endpoints() {
+        let answer = |texts: [&str; 4]| ordered(texts.iter().map(|t| t.parse().expect("addr")));
+        let a = answer([
+            "10.0.0.2:80",
+            "[2001:db8::1]:80",
+            "10.0.0.1:80",
+            "10.0.0.2:80",
+        ]);
+        let b = answer([
+            "10.0.0.1:80",
+            "10.0.0.2:80",
+            "10.0.0.2:80",
+            "[2001:db8::1]:80",
+        ]);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 3);
     }
 
     #[test]

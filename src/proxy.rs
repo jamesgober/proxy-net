@@ -231,7 +231,8 @@ impl ProxyHandle {
                                 .adaptive
                                 .as_ref()
                                 .and_then(|a| a.get(i))
-                                .map(crate::core::adaptive::GradientLimit::limit),
+                                .map(|l| l.limit()),
+                            failing: p.balancer.is_failing(id),
                         }
                     })
                     .collect(),
@@ -256,8 +257,8 @@ impl ProxyHandle {
 
     /// Replaces the whole configuration while traffic flows. Exchanges in
     /// flight finish on the configuration they started with; an endpoint in
-    /// both (same pool name and address) keeps its health and its pooled
-    /// connections; one that is gone takes nothing new.
+    /// both (same pool name and address) keeps its health, its counts and
+    /// estimates, and its pooled connections; one that is gone takes nothing new.
     ///
     /// ```no_run
     /// let running = proxy_net::proxy("127.0.0.1:8080", ["127.0.0.1:3000"])?;
@@ -348,4 +349,8 @@ pub struct EndpointHealth {
     pub ramp: u32,
     /// Its adaptive concurrency limit, when the pool has one (0.7).
     pub adaptive_limit: Option<u32>,
+    /// Whether it answers far more server errors than the best endpoint of
+    /// the pool, so that least connections and power of two choices give it
+    /// at most its weight's share (0.9.1).
+    pub failing: bool,
 }

@@ -1,6 +1,8 @@
 //! The retry budget: retries in flight stay a bounded share of the pool's
 //! active exchanges, so a failing pool cannot multiply its own load.
 
+use alloc::sync::Arc;
+
 use super::atomic::{AtomicU32, Ordering, update_u32};
 use crate::pool::Retry;
 
@@ -18,6 +20,14 @@ pub fn is_idempotent(method: &[u8]) -> bool {
         method,
         b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE" | b"PUT" | b"DELETE"
     )
+}
+
+/// The counts of a [`RetryBudget`], shared with the one that replaces it in
+/// a live change.
+#[derive(Debug, Default)]
+struct Counts {
+    active: AtomicU32,
+    retries: AtomicU32,
 }
 
 /// Counts a pool's active exchanges and retries and grants retries within
@@ -38,8 +48,7 @@ pub fn is_idempotent(method: &[u8]) -> bool {
 /// ```
 #[derive(Debug)]
 pub struct RetryBudget {
-    active: AtomicU32,
-    retries: AtomicU32,
+    counts: Arc<Counts>,
     percent: u32,
     min: u32,
 }
@@ -49,44 +58,53 @@ impl RetryBudget {
     pub fn new(retry: &Retry) -> RetryBudget {
         let (percent, min) = retry.budget_value();
         RetryBudget {
-            active: AtomicU32::new(0),
-            retries: AtomicU32::new(0),
+            counts: Arc::default(),
             percent: u32::from(percent),
             min: u32::from(min),
         }
     }
 
+    /// Continues the counts of `old` in a live change, with this budget's own
+    /// settings.
+    #[cfg(feature = "client")]
+    pub(crate) fn adopt(&mut self, old: &RetryBudget) {
+        self.counts = Arc::clone(&old.counts);
+    }
+
     /// An exchange started.
     pub fn exchange_started(&self) {
-        let _ = self.active.fetch_add(1, Ordering::AcqRel);
+        let _ = self.counts.active.fetch_add(1, Ordering::AcqRel);
     }
 
     /// An exchange finished.
     pub fn exchange_finished(&self) {
-        let _ = update_u32(&self.active, |a| a.checked_sub(1));
+        let _ = update_u32(&self.counts.active, |a| a.checked_sub(1));
     }
 
     /// Takes a retry place if the budget allows one; `false` means fail the
     /// exchange instead of retrying.
     pub fn try_retry(&self) -> bool {
-        let active = u64::from(self.active.load(Ordering::Acquire));
+        let active = u64::from(self.counts.active.load(Ordering::Acquire));
         let cap = (active * u64::from(self.percent) / 100).max(u64::from(self.min));
-        update_u32(&self.retries, |r| (u64::from(r) < cap).then_some(r + 1)).is_ok()
+        update_u32(&self.counts.retries, |r| {
+            (u64::from(r) < cap).then_some(r + 1)
+        })
+        .is_ok()
     }
 
     /// A retry granted by [`try_retry`](RetryBudget::try_retry) finished.
     pub fn retry_finished(&self) {
-        let _ = update_u32(&self.retries, |r| r.checked_sub(1));
+        let _ = update_u32(&self.counts.retries, |r| r.checked_sub(1));
     }
 
     /// Active exchanges.
     pub fn active(&self) -> u32 {
-        self.active.load(Ordering::Acquire)
+        self.counts.active.load(Ordering::Acquire)
     }
 
     /// Retries in flight.
     pub fn retries(&self) -> u32 {
-        self.retries.load(Ordering::Acquire)
+        self.counts.retries.load(Ordering::Acquire)
     }
 }
 
@@ -113,6 +131,21 @@ mod tests {
             b.exchange_finished();
         }
         assert_eq!(b.active(), 0);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_a_live_change_keeps_the_counts() {
+        let old = RetryBudget::new(&Retry::default().budget(0, 2));
+        old.exchange_started();
+        assert!(old.try_retry());
+        let mut new = RetryBudget::new(&Retry::default().budget(0, 1));
+        new.adopt(&old);
+        assert_eq!((new.active(), new.retries()), (1, 1));
+        assert!(!new.try_retry());
+        old.retry_finished();
+        old.exchange_finished();
+        assert_eq!((new.active(), new.retries()), (0, 0));
     }
 
     #[test]

@@ -685,9 +685,12 @@ impl HttpService for ProxyService {
                     }
                 };
                 if start.fields.len() > MAX_REPLY_FIELDS {
+                    let f = current
+                        .forward
+                        .refuse_response(ErrorClass::Limit(LimitKind::ResponseHead));
+                    spare::give_list(start.fields);
                     forget(&mut slots, env);
-                    let _ = reply.text(502, "the upstream's response head is too large");
-                    return Outcome::Done;
+                    return ProxyService::answer(f, reply);
                 }
                 let _ = reply.status(start.status);
                 current.sized = start.body_len;
