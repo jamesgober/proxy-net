@@ -1,6 +1,7 @@
 //! The proxy's configuration: the builder and the validated snapshot.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::vec::Vec;
 
 use crate::core::RouteTable;
@@ -305,7 +306,9 @@ impl ProxyBuilder {
             unknown_host: self.unknown_host,
             limits: self.limits,
             forwarded: self.forwarded,
+            stripped_lengths: stripped.iter().fold(0, |m, s| m | length_bit(s.len())),
             stripped: stripped.into_boxed_slice(),
+            via_value: via.as_ref().map(|p| format!("1.1 {p}").into_boxed_str()),
             via,
             frame_facts: self.frame_facts,
             hash_key: self.hash_key,
@@ -333,10 +336,19 @@ pub struct Config {
     limits: Limits,
     forwarded: Forwarded,
     stripped: Box<[Box<str>]>,
+    /// Bit `n` is set when a name in `stripped` has `n` bytes (63: or more).
+    stripped_lengths: u64,
     via: Option<Box<str>>,
+    /// The `Via` value: `1.1` and the pseudonym.
+    via_value: Option<Box<str>>,
     frame_facts: bool,
     hash_key: [u8; 16],
     request_id: Option<Box<str>>,
+}
+
+/// The bit of a name of `len` bytes in `Config::stripped_lengths`.
+fn length_bit(len: usize) -> u64 {
+    1 << len.min(63)
 }
 
 impl Config {
@@ -380,6 +392,17 @@ impl Config {
     /// written (lowercase).
     pub fn stripped_headers(&self) -> impl Iterator<Item = &str> {
         self.stripped.iter().map(|s| &**s)
+    }
+
+    /// Whether `name` (any case) is one of `stripped_headers`.
+    pub(crate) fn strips(&self, name: &str) -> bool {
+        self.stripped_lengths & length_bit(name.len()) != 0
+            && self.stripped.iter().any(|s| s.eq_ignore_ascii_case(name))
+    }
+
+    /// The value of the `Via` field this proxy adds.
+    pub(crate) fn via_value(&self) -> Option<&str> {
+        self.via_value.as_deref()
     }
 
     /// The `Via` pseudonym, or `None` when `Via` is off.

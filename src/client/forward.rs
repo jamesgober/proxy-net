@@ -14,8 +14,8 @@ use super::runtime::Runtime;
 use super::spare;
 use crate::core::{
     Action, BodyFacts, EndpointId, ErrorClass, Event, Exchange, FieldList, FieldSource,
-    ForwardFacts, LimitKind, Outcome, RefusalKind, Tick, is_idempotent, request_fields_in,
-    response_fields_in,
+    ForwardFacts, LimitKind, Outcome, RefusalKind, Tick, is_idempotent, request_fields,
+    response_fields,
 };
 use crate::observe::{Counters, Finished};
 
@@ -612,7 +612,7 @@ impl Forward {
         .upstream_tls(config.pool_at(self.pool).is_some_and(|p| p.tls().is_some()))
         .body(self.parts.body);
         let (mut list, mut target) = (spare::list(), spare::bytes());
-        let built = request_fields_in(
+        let built = request_fields(
             &self.parts.fields,
             &facts,
             route,
@@ -691,7 +691,7 @@ impl Forward {
                     self.status = Some(status);
                     let mut list = spare::list();
                     if let Err(c) =
-                        response_fields_in(&HeadFields(&head), route, &rt.config, &mut list)
+                        response_fields(&HeadFields(&head), route, &rt.config, &mut list)
                     {
                         spare::give_list(list);
                         return Err(c);

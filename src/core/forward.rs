@@ -10,11 +10,13 @@
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 
+use parse_net::Host;
 use parse_net::forwarded::{Element, Node, NodePort, Proto};
 
 use super::class::{ErrorClass, RefusalKind};
 use super::fields::{FieldList, FieldSource};
 use super::route::{CompiledRoute, PathRewrite};
+use super::write::{push_decimal, push_ip};
 use crate::config::{ByNode, Config, ForwardedStyle};
 use crate::endpoint::{Endpoint, EndpointAddr};
 use crate::rewrite::{HeaderRule, HostHeader};
@@ -183,7 +185,7 @@ where
     I: IntoIterator<Item = &'v [u8]>,
 {
     via_values.into_iter().any(|value| {
-        elements(value).any(|element| {
+        any_element(value, |element| {
             let mut parts = element
                 .split(|b| *b == b' ' || *b == b'\t')
                 .filter(|p| !p.is_empty());
@@ -206,19 +208,17 @@ impl core::fmt::Write for Bytes<'_> {
     }
 }
 
-/// The elements of a comma-separated list value, through parse-net; a value
-/// that is not a valid list is split at every comma (only used for matching,
-/// never written).
-fn elements(value: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let parsed: Vec<&[u8]> = match parse_net::list(value) {
-        Ok(list) => list.iter().collect(),
+/// Whether `is` holds for an element of a comma-separated list value, read
+/// through parse-net; a value that is not a valid list is split at every
+/// comma (only used for matching, never written).
+fn any_element(value: &[u8], mut is: impl FnMut(&[u8]) -> bool) -> bool {
+    match parse_net::list(value) {
+        Ok(list) => list.iter().any(is),
         Err(_) => value
             .split(|b| *b == b',')
             .map(trim)
-            .filter(|e| !e.is_empty())
-            .collect(),
-    };
-    parsed.into_iter()
+            .any(|e| !e.is_empty() && is(e)),
+    }
 }
 
 fn trim(s: &[u8]) -> &[u8] {
@@ -232,24 +232,57 @@ fn trim(s: &[u8]) -> &[u8] {
     }
 }
 
-/// The tokens every `Connection` field names, lowercase-compared later.
-fn connection_options<F: FieldSource + ?Sized>(fields: &F) -> Result<Vec<&[u8]>, ErrorClass> {
-    let mut out = Vec::new();
-    for (name, value) in fields.fields() {
-        if name.eq_ignore_ascii_case("connection") {
-            let list = parse_net::list(value)
-                .map_err(|_| ErrorClass::Refused(RefusalKind::InvalidField))?;
-            out.extend(list.iter());
-        }
-    }
-    Ok(out)
+/// The fields named by `Connection` that are not removed anyway. The first
+/// few are kept in place, so a usual request allocates nothing for them.
+struct Named<'f> {
+    few: [&'f [u8]; 4],
+    len: usize,
+    more: Vec<&'f [u8]>,
 }
 
-fn dropped(name: &str, options: &[&[u8]]) -> bool {
-    HOP_BY_HOP.iter().any(|h| h.eq_ignore_ascii_case(name))
-        || options
-            .iter()
+impl<'f> Named<'f> {
+    /// Reads every `Connection` field of `fields`.
+    fn by<F: FieldSource + ?Sized>(fields: &'f F) -> Result<Named<'f>, ErrorClass> {
+        let mut named = Named {
+            few: [&[]; 4],
+            len: 0,
+            more: Vec::new(),
+        };
+        for (name, value) in fields.fields() {
+            if name.eq_ignore_ascii_case("connection") {
+                let list = parse_net::list(value)
+                    .map_err(|_| ErrorClass::Refused(RefusalKind::InvalidField))?;
+                for option in list.iter().filter(|o| !is_hop_by_hop(o)) {
+                    match named.few.get_mut(named.len) {
+                        Some(place) => {
+                            *place = option;
+                            named.len += 1;
+                        }
+                        None => named.more.push(option),
+                    }
+                }
+            }
+        }
+        Ok(named)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        let few = self.few.iter().take(self.len);
+        few.chain(&self.more)
             .any(|o| o.eq_ignore_ascii_case(name.as_bytes()))
+    }
+}
+
+/// True for a field in `HOP_BY_HOP`; most names end at their length.
+fn is_hop_by_hop(name: &[u8]) -> bool {
+    matches!(name.len(), 2 | 7 | 10 | 14 | 16..=19)
+        && HOP_BY_HOP
+            .iter()
+            .any(|h| h.as_bytes().eq_ignore_ascii_case(name))
+}
+
+fn dropped(name: &str, options: &Named<'_>) -> bool {
+    is_hop_by_hop(name.as_bytes()) || options.has(name)
 }
 
 fn apply_rules(rules: &[HeaderRule], out: &mut FieldList) {
@@ -332,20 +365,7 @@ pub fn rewrite_target(target: &[u8], rewrite: &PathRewrite, out: &mut Vec<u8>) {
 ///
 /// `Loop` when `Via` names this proxy; `Refused(InvalidField)` when a
 /// `Connection` value is not a list.
-pub fn request_fields(
-    fields: &[(&str, &[u8])],
-    facts: &ForwardFacts<'_>,
-    route: &CompiledRoute,
-    config: &Config,
-    out: &mut FieldList,
-    target: &mut Vec<u8>,
-) -> Result<(), ErrorClass> {
-    request_fields_in(fields, facts, route, config, out, target)
-}
-
-/// [`request_fields`] over any field store, so a caller's list is read in
-/// place.
-pub(crate) fn request_fields_in<F: FieldSource + ?Sized>(
+pub fn request_fields<F: FieldSource + ?Sized>(
     fields: &F,
     facts: &ForwardFacts<'_>,
     route: &CompiledRoute,
@@ -363,16 +383,13 @@ pub(crate) fn request_fields_in<F: FieldSource + ?Sized>(
             return Err(ErrorClass::Loop);
         }
     }
-    let options = connection_options(fields)?;
+    let options = Named::by(fields)?;
     push_host(facts, route, out);
     for (name, value) in fields.fields() {
-        let stripped = config
-            .stripped_headers()
-            .any(|s| s.eq_ignore_ascii_case(name));
         let expect_continue = name.eq_ignore_ascii_case("expect")
             && trim(value).eq_ignore_ascii_case(b"100-continue");
         if dropped(name, &options)
-            || stripped
+            || config.strips(name)
             || expect_continue
             || name.eq_ignore_ascii_case("host")
             || name.eq_ignore_ascii_case(FRAME_FIELD)
@@ -391,8 +408,8 @@ pub(crate) fn request_fields_in<F: FieldSource + ?Sized>(
         }
     }
     push_forwarding(fields, facts, config, out);
-    if let Some(p) = config.via() {
-        push_via(p, out);
+    if let Some(via) = config.via_value() {
+        out.push("via", via.as_bytes());
     }
     if config.frame_facts() {
         push_frame_facts(facts, out);
@@ -402,7 +419,6 @@ pub(crate) fn request_fields_in<F: FieldSource + ?Sized>(
 }
 
 fn push_host(facts: &ForwardFacts<'_>, route: &CompiledRoute, out: &mut FieldList) {
-    use core::fmt::Write;
     match route.host_header() {
         HostHeader::Fixed(h) => out.push("host", h.as_bytes()),
         HostHeader::Endpoint => {
@@ -412,18 +428,12 @@ fn push_host(facts: &ForwardFacts<'_>, route: &CompiledRoute, out: &mut FieldLis
             out.push_with("host", |v| {
                 match (e.server_name_value(), e.addr()) {
                     (Some(name), _) => v.extend_from_slice(name.as_bytes()),
-                    (None, EndpointAddr::Ip(a)) => match a.ip() {
-                        IpAddr::V4(ip) => {
-                            let _ = write!(Bytes(v), "{ip}");
-                        }
-                        IpAddr::V6(ip) => {
-                            let _ = write!(Bytes(v), "[{ip}]");
-                        }
-                    },
+                    (None, EndpointAddr::Ip(a)) => push_host_ip(a.ip(), v),
                     (None, EndpointAddr::Name { host, .. }) => v.extend_from_slice(host.as_bytes()),
                 }
                 if port != default {
-                    let _ = write!(Bytes(v), ":{port}");
+                    v.push(b':');
+                    push_decimal(port, v);
                 }
             });
         }
@@ -431,12 +441,16 @@ fn push_host(facts: &ForwardFacts<'_>, route: &CompiledRoute, out: &mut FieldLis
     }
 }
 
-/// `Via: 1.1 <pseudonym>`.
-fn push_via(pseudonym: &str, out: &mut FieldList) {
-    out.push_with("via", |v| {
-        v.extend_from_slice(b"1.1 ");
-        v.extend_from_slice(pseudonym.as_bytes());
-    });
+/// An address as a URI host: IPv6 in brackets.
+fn push_host_ip(ip: IpAddr, out: &mut Vec<u8>) {
+    let v6 = ip.is_ipv6();
+    if v6 {
+        out.push(b'[');
+    }
+    push_ip(ip, out);
+    if v6 {
+        out.push(b']');
+    }
 }
 
 /// Writes one `Forwarded` element: `for`, `proto`, and `by` through
@@ -455,6 +469,12 @@ fn write_element(e: &Element<'_>, out: &mut Vec<u8>) -> Result<(), ()> {
         out.truncate(start);
         return Err(());
     }
+    write_host_pair(e, start, out)
+}
+
+/// Adds `host` to the element that begins at `start`; on `Err` the element is
+/// removed.
+fn write_host_pair(e: &Element<'_>, start: usize, out: &mut Vec<u8>) -> Result<(), ()> {
     let Some(h) = &e.host else {
         return Ok(());
     };
@@ -463,19 +483,73 @@ fn write_element(e: &Element<'_>, out: &mut Vec<u8>) -> Result<(), ()> {
     }
     out.extend_from_slice(b"host=");
     let at = out.len();
-    if h.write_to(out).is_err()
-        || out[at..]
-            .iter()
-            .any(|&b| b == b'"' || b == b'\\' || !(0x21..0x7f).contains(&b))
+    match h.host {
+        Host::Name(name) => out.extend_from_slice(name),
+        Host::V4(ip) => push_host_ip(ip.into(), out),
+        Host::V6(ip) => push_host_ip(ip.into(), out),
+        Host::Future(literal) => {
+            out.push(b'[');
+            out.extend_from_slice(literal);
+            out.push(b']');
+        }
+    }
+    if let Some(port) = h.port {
+        out.push(b':');
+        push_decimal(port, out);
+    }
+    if crate::syntax::is_token(&out[at..]) {
+        return Ok(());
+    }
+    if out[at..]
+        .iter()
+        .any(|&b| b == b'"' || b == b'\\' || !(0x21..0x7f).contains(&b))
     {
         out.truncate(start);
         return Err(());
     }
-    if !crate::syntax::is_token(&out[at..]) {
-        out.insert(at, b'"');
-        out.push(b'"');
-    }
+    out.insert(at, b'"');
+    out.push(b'"');
     Ok(())
+}
+
+/// [`write_element`] for this hop, whose `for` is an address without a port
+/// or unknown. A `by` node still goes through parse-net, which checks it.
+fn write_this_hop(e: &Element<'_>, out: &mut Vec<u8>) -> Result<(), ()> {
+    let start = out.len();
+    let proto: &[u8] = match e.proto {
+        Some(Proto::Https) => b";proto=https",
+        Some(Proto::Http) => b";proto=http",
+        None => b"",
+        Some(_) => return write_element(e, out),
+    };
+    match e.for_ {
+        Some(Node::Addr(ip @ IpAddr::V4(_), None)) => {
+            out.extend_from_slice(b"for=");
+            push_ip(ip, out);
+        }
+        Some(Node::Addr(ip @ IpAddr::V6(_), None)) => {
+            out.extend_from_slice(b"for=\"[");
+            push_ip(ip, out);
+            out.extend_from_slice(b"]\"");
+        }
+        Some(Node::Unknown(None)) => out.extend_from_slice(b"for=unknown"),
+        _ => return write_element(e, out),
+    }
+    out.extend_from_slice(proto);
+    if e.by.is_some() {
+        out.push(b';');
+        let by = Element {
+            for_: None,
+            by: e.by,
+            host: None,
+            proto: None,
+        };
+        if parse_net::forwarded::write_element(&by, out).is_err() {
+            out.truncate(start);
+            return Err(());
+        }
+    }
+    write_host_pair(e, start, out)
 }
 
 /// The elements of the incoming chain added by trusted proxies: the last
@@ -610,7 +684,7 @@ fn push_forwarding<F: FieldSource + ?Sized>(
                 }
             }
             let start = value.len();
-            if write_element(&element, value).is_err() {
+            if write_this_hop(&element, value).is_err() {
                 value.truncate(start);
                 // The host could not be written: write the element without
                 // it.
@@ -618,32 +692,30 @@ fn push_forwarding<F: FieldSource + ?Sized>(
                     host: None,
                     ..element
                 };
-                let _ = parse_net::forwarded::write_element(&element, value);
+                let _ = write_this_hop(&element, value);
             }
         });
     }
     if matches!(style, ForwardedStyle::Both | ForwardedStyle::XForwarded) {
-        use core::fmt::Write;
         match (&chain, facts.peer) {
             (Some((_, addrs)), Some(peer)) => {
                 out.push_with("x-forwarded-for", |v| {
-                    let mut w = Bytes(v);
-                    for a in addrs {
-                        let _ = write!(w, "{a}, ");
+                    for &a in addrs {
+                        push_ip(a, v);
+                        v.extend_from_slice(b", ");
                     }
                     if addrs.is_empty() {
                         if let Some(c) = facts.client {
-                            let _ = write!(w, "{}, ", c.ip());
+                            push_ip(c.ip(), v);
+                            v.extend_from_slice(b", ");
                         }
                     }
-                    let _ = write!(w, "{}", peer.ip());
+                    push_ip(peer.ip(), v);
                 });
             }
             _ => {
                 if let Some(c) = facts.client {
-                    out.push_with("x-forwarded-for", |v| {
-                        let _ = write!(Bytes(v), "{}", c.ip());
-                    });
+                    out.push_with("x-forwarded-for", |v| push_ip(c.ip(), v));
                 }
             }
         }
@@ -696,35 +768,33 @@ fn push_frame_facts(facts: &ForwardFacts<'_>, out: &mut FieldList) {
 /// # Errors
 ///
 /// `UpstreamProtocol` when the upstream's `Connection` value is not a list.
-pub fn response_fields(
-    fields: &[(&str, &[u8])],
-    route: &CompiledRoute,
-    config: &Config,
-    out: &mut FieldList,
-) -> Result<(), ErrorClass> {
-    response_fields_in(fields, route, config, out)
-}
-
-/// [`response_fields`] over any field store.
-pub(crate) fn response_fields_in<F: FieldSource + ?Sized>(
+pub fn response_fields<F: FieldSource + ?Sized>(
     fields: &F,
     route: &CompiledRoute,
     config: &Config,
     out: &mut FieldList,
 ) -> Result<(), ErrorClass> {
     out.clear();
-    let options = connection_options(fields).map_err(|_| ErrorClass::UpstreamProtocol)?;
+    let options = Named::by(fields).map_err(|_| ErrorClass::UpstreamProtocol)?;
     for (name, value) in fields.fields() {
         if !dropped(name, &options) {
             out.push(name, value);
         }
     }
     apply_rules(route.response_rules(), out);
-    if let Some(p) = config.via() {
-        push_via(p, out);
+    if let Some(via) = config.via_value() {
+        out.push("via", via.as_bytes());
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "reference.rs"]
+mod reference;
+
+#[cfg(test)]
+#[path = "same_bytes.rs"]
+mod same_bytes;
 
 #[cfg(test)]
 mod tests {
