@@ -101,7 +101,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-proxy-net = "0.9"
+proxy-net = "0.10"
 ```
 
 Without the standard library (the configuration types and the core only):
@@ -221,7 +221,7 @@ assert_eq!(err.to_string(), "pool \"db\" endpoint 0: the port is missing (write 
 
 ## **Status: Feature complete**
 
-**Current Version:** `0.9.3`. The public API is written in [`docs/API.md`](./docs/API.md), with the version each part ships in. Every feature planned for 1.0 is in: forwarding, TLS and the PROXY protocol to upstreams, the WebSocket bridge (`wss` included), live reload, draining, discovery, slow start, and request ids. The request path is measured against nginx, HAProxy, Envoy, and Pingora in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). Every threat in the threat model has an attack test, listed in [`docs/SECURITY.md`](./docs/SECURITY.md) with the 24-hour fuzz and soak results. What remains is time in service.
+**Current Version:** `0.10.0`. The public API is written in [`docs/API.md`](./docs/API.md), with the version each part ships in. Every feature planned for 1.0 is in: forwarding, TLS and the PROXY protocol to upstreams, the WebSocket bridge (`wss` included), live reload, draining, discovery, slow start, and request ids. The request path is measured against nginx, HAProxy, Envoy, and Pingora in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). Every threat in the threat model has an attack test, listed in [`docs/SECURITY.md`](./docs/SECURITY.md) with the 24-hour fuzz and soak results. What remains is time in service.
 
 **Target:** `1.0.0`, after the roadmap in [`dev/ROADMAP.md`](./dev/ROADMAP.md).
 
@@ -238,10 +238,11 @@ assert_eq!(err.to_string(), "pool \"db\" endpoint 0: the port is missing (write 
 - **Performance** - buffers kept per worker (10 allocations per proxied request), a connection pool with no system call under its lock, a host index for routes, and benchmarks against other proxies.
 - **Live changes** - reload, endpoint replacement, draining, discovery with an allowlist, slow start.
 - **Request ids and append mode** - a request id field kept or written, and forwarding chains from trusted proxies kept.
+- **Restarts** - wait until a server is empty, put it back, and care with one that just came back; an account of how every request ended.
+- **Unix sockets** - a server behind a socket file, with a check of the user who listens there before anything is sent.
 - **Hardening** - an attack test for every threat, chains and failover across several proxies, the upstream bytes checked against a second parser, 24-hour fuzzing and soaks, and the memory an exchange holds.
 
 **What's planned**:
-- `0.10.0`: an upstream behind a Unix socket, with a check of the user it runs as, and the calls a rolling restart needs.
 - `0.11.0`: the API frozen, a 72-hour soak, and an outside review.
 
 **Performance targets** for 1.0.0, measured in [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md):

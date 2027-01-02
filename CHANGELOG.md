@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+---
+
+## [0.10.0] - 2027-01-02
+
 ### Added
 
 - `ProxyHandle::wait_drained` and `drained`: whether anything of this proxy

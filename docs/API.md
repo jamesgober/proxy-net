@@ -15,7 +15,7 @@
 <br>
 
 > Every public item of `proxy-net`: what it does, its parameters, its errors,
-> and examples. **Version `0.9.3`.** This file is the API
+> and examples. **Version `0.10.0`.** This file is the API
 > contract: items marked *shipped* are in this build; items marked with a
 > later version are the locked shape of what comes next, and their names and
 > signatures change only with a migration note.
@@ -121,7 +121,7 @@ proxy-net receives requests that serve-net has already admitted, picks an upstre
 | 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len`, `HealthCheck::header`; a kept connection closed before answering is retried (*shipped*) |
 | 0.9.0 | serve-net 0.12, tls-net 0.13; late health checks left out (`Observer::health_check_discarded`); `RefusalKind::Protocol`: HTTP/2 is not supported on a server of your own (*shipped*) |
 | 0.9.1 | what is measured on an endpoint stays across live changes; `Balancer::answered` and `is_failing`, `EndpointHealth::failing` (*shipped*) |
-| 0.10.0 | an upstream behind a Unix socket, with a check of the user it runs as |
+| 0.10.0 | `EndpointAddr::Unix`, `Pool::unix_peer`, `ErrorClass::UpstreamPeer`; `wait_drained`, `drained`, `restore_endpoint`, `ready`; unproven servers; `EndpointHealth::attempts`, `ProxyStats::requests`; `core::FieldSource` |
 
 ### Features
 

@@ -301,6 +301,7 @@ mod tests {
     /// has Unix sockets on. Windows does not tell the user: there only
     /// `any` passes.
     #[test]
+    #[allow(clippy::print_stderr)]
     fn test_nothing_is_sent_before_the_listener_is_checked() {
         let path = std::env::temp_dir().join(std::format!("pn-{}.s", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -320,12 +321,23 @@ mod tests {
         let mut met = vec![(UnixPeer::user(uid.map_or(1, |u| u + 1)), false)];
         met.extend(uid.map(|u| (UnixPeer::user(u), true)));
         met.push((UnixPeer::any(), true));
-        let first = listener.accept().expect("the first");
+        let first = listener.accept_timeout(Duration::from_secs(20));
+        let first = first.expect("accept").expect("the first");
         for (peer, good) in met {
             let endpoint = EndpointAddr::Unix(text.into());
             let connector = TcpConnector::new().unix_peer(peer);
             let made = connector.connect(&endpoint, b"PROXY", soon());
-            let (mut server, _) = listener.accept().expect("accept");
+            // Without a limit this test did not end on macOS. Presumably a
+            // connection closed before it is accepted is dropped there; that
+            // is not confirmed. A refused one may be missing here, no other.
+            let wait = Duration::from_secs(if good { 20 } else { 1 });
+            let met = listener.accept_timeout(wait).expect("accept");
+            let Some((mut server, _)) = met else {
+                assert!(!good, "{peer:?} did not arrive");
+                std::eprintln!("a refused connection did not arrive");
+                assert!(matches!(made, Err(ErrorClass::UpstreamPeer)));
+                continue;
+            };
             let mut buf = [0u8; 16];
             match made {
                 Ok(mut io) => {

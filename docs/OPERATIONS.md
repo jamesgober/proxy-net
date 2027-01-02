@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.9.3`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
+> status means. Version `0.10.0`; what changed in 0.8 or later is marked (0.8), (0.9), or (0.10). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.
@@ -817,9 +817,9 @@ What to know:
   something still ran on it.
 - The cost is a few additions in memory per request, no allocation. Measured
   with a loop that counts five million requests and does nothing else: 26 ns
-  per request on a Windows desktop and 36 ns on Linux in CI with one thread.
-  The worst case is two threads doing this at once on one endpoint: 78 to
-  114 ns, and 225 ns in CI. That is over the limit of 100 ns per request that
+  per request on a Windows desktop and 14 to 36 ns in CI with one thread. The
+  worst case is two threads doing this at once on one endpoint: 78 to 114 ns,
+  and 100 to 225 ns in CI. That is over the limit of 100 ns per request that
   was set for it. Requests that also use the network rarely count at the same
   moment.
 

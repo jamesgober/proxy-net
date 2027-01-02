@@ -93,7 +93,7 @@
 ## v0.9.3 - Upgrades (2027-01-01)
 - [x] An upgrade that is not completed closes its upstream side at once (D-099).
 
-## v0.10.0 - Unix-Socket Upstream and Rolling Restarts
+## v0.10.0 - Unix-Socket Upstream and Rolling Restarts (2027-01-02)
 Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection` (a connect with a timeout, a probe, the socket handed out), and the current libraries did not need to wait with it.
 - [x] A Unix-socket upstream (D-088, D-104): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamPeer` in the observer's `retry` and `finished`, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.
 - [x] The calls a rolling restart needs (D-093, D-100): `wait_drained(pool, endpoint, within)`, which says empty, how much is left when the time runs out, or that it cannot know; `restore_endpoint(pool, endpoint)`, which ends a drain and lets the health checks readmit the server; `ready()`, whether this proxy is fit to serve. They stand on one count per server that survives reloads and includes bridged WebSockets.
