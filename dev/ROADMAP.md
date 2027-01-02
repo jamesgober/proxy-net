@@ -100,9 +100,11 @@ Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection
 - [x] A server that was added or came back gets only requests that can be sent again, one at a time until its first good answer (D-102).
 - [x] An account of how every request and every attempt at a server ended, and the exchange walked over every order of events (D-103). The server's own count beside it waits for serve-net.
 - [x] The time a healthy server takes to reach its full share, measured in CI with and without a slow start, in `docs/OPERATIONS.md`.
-- [x] Read by somebody outside before the release; what was found is fixed with a test that fails without the fix (D-105).
+- [x] The idle time starts again with each piece of a response (D-105).
 
-Found in that reading and left for 0.10.1, each with its reason:
+Left for 0.10.1, each with its reason:
+- [ ] `Inbound::request_timeout`: an upload through `serve` has serve-net's 30 s, with no setting for it. It adds to the API, and comes with an upload and a download end to end that take longer than the limit.
+- [ ] `Timeouts::total` for an upload past `request_buffer`, measured from the moment the server had all of it.
 - [ ] An upload past `request_buffer` gets a 502 when the connect is refused, though nothing was sent and the held part could go to another server. Old, and a test holds it to that on purpose; it needs a second look at what may be repeated.
 - [ ] One failure counts twice when the retry budget refuses the retry. Old; it changes how soon servers are ejected, so it goes with the next two.
 - [ ] What a 5xx says about a server, for one that is unproven and for the statuses in `Retry::on_status`: one rule for both, decided together with the item before.

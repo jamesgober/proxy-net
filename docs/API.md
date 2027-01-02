@@ -336,6 +336,7 @@ impl Inbound {
 - Behind a load balancer or another proxy every client arrives from a few addresses: raise `max_per_source` to what each of them carries. Connections past the connection cap (`max_connections`, or three quarters of the workers: 192 of 256) are answered 503; a per-source cap above the workers themselves is refused at start.
 - `read_buffer` (0.7) is what each client connection reads into, 16 KiB by default. 4 KiB brings an active exchange from about 27 KiB of heap to about 15 KiB and halves upload throughput per connection (about 500 MiB/s against 1.1 GB/s); see `docs/PERFORMANCE.md`.
 - `ingress` (0.8): behind a load balancer or another proxy, the trusted front end and how it names the client (`X-Forwarded-For`, another forwarded field, or the PROXY protocol), as serve-net's `Ingress`. The client the forwarding headers write is then the one the front end names, and append mode keeps the trusted hops (D-080). A trusted peer that names no client is refused. `serve_net` is re-exported for these types.
+- There is no setting yet for serve-net's `request_timeout`: 30 s from the first byte of a request to the end of its body. A longer upload gets a 408 or is cut off, whatever the pool's timeouts say. For uploads that take longer, use a serve-net server of your own with `Limits::request_timeout` (up to 1 h) and [`Proxy::service`](#proxy).
 - A zero setting, or a read buffer that is not a power of two from 1 KiB to 64 KiB, is refused with `ProxyError::Inbound`.
 
 ```rust
@@ -1101,6 +1102,8 @@ An origin behind a trusted-proxy ingress (serve-net's `Ingress::Proxy`, for one)
 | `write_idle` (a write making no progress) | 60 s |
 | `total` | none; at least `connect` when set |
 | `tunnel_idle` (bridged WebSocket) | 300 s |
+
+`total` covers every attempt and the whole response, so it also ends event streams and long downloads: give those a pool without it. WebSockets ignore it. Without it a response lasts as long as bytes come.
 
 ### `PoolLimits`
 

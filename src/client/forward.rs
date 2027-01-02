@@ -1057,8 +1057,8 @@ impl Forward {
         }
         if let (Some(id), Some(p)) = (self.endpoint, self.rt.pools.get(self.pool)) {
             let outcome = match class {
-                // The endpoint had answered, or the client was still
-                // sending: the time may have been the client's.
+                // The endpoint had answered, or the request was not held
+                // whole: the time may have been the client's.
                 ErrorClass::Timeout(TimeoutKind::Total) if !self.waited_for_it() => {
                     Outcome::Neutral
                 }
@@ -1074,8 +1074,8 @@ impl Forward {
         self.unbalance();
     }
 
-    /// True when the endpoint had the request at once and had not answered:
-    /// all the time was its own.
+    /// True when the request was held whole, so that the endpoint had it at
+    /// once, and no answer had begun: all the time was its own.
     fn waited_for_it(&self) -> bool {
         self.is_held() && !self.exchange.as_ref().is_some_and(Exchange::relayed)
     }

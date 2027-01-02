@@ -249,9 +249,9 @@ mod requests {
 
     use proxy_net::client::{Connector, UpstreamIo};
     use proxy_net::core::ErrorClass;
+    use proxy_net::serve_net::{KeepAlive, ListenerSpec, Server, Workers};
     use proxy_net::{
-        Attempts, EndpointAddr, Inbound, Limits, Outlier, Pool, ProxyBuilder, Retry, Route,
-        Timeouts,
+        Attempts, EndpointAddr, Limits, Outlier, Pool, ProxyBuilder, Retry, Route, Timeouts,
     };
 
     use super::{Does, Io, support};
@@ -454,7 +454,7 @@ mod requests {
             .attempts(3)
             .on_status(&[503])
             .budget(100, 1000);
-        let running = ProxyBuilder::new()
+        let proxy = ProxyBuilder::new()
             .pool(
                 "app",
                 Pool::new(["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"])
@@ -464,34 +464,51 @@ mod requests {
             .route(Route::any().path("/app").to("app"))
             .connector(Varied(AtomicU64::new(0)))
             .build()
-            .expect("build")
-            .serve_with("127.0.0.1:0", Inbound::new().workers(64).max_per_source(64))
+            .expect("build");
+        // A server of its own, for connections that last: every one that ends
+        // keeps a port for a while, and Windows has 16,384.
+        let server = Server::builder()
+            .listener(ListenerSpec::tcp("long", "127.0.0.1:0"))
+            .workers(Workers::blocking(64))
+            .keep_alive(KeepAlive::new().max_requests(u32::MAX))
+            .serve(proxy.service())
             .expect("serve");
-        let addr = running.local_addr().expect("addr");
-        let h = running.handle();
-        // Every eleventh is an upload, every thirteenth has no route.
+        let addr = server.local_addr().expect("addr");
+        let h = proxy.handle();
+        // Every eleventh is an upload.
         let mut batch = Vec::new();
-        for i in 1..=AT_ONCE {
-            let path = if i % 13 == 0 { "/else" } else { "/app" };
+        for i in 1..AT_ONCE {
             let text = if i % 11 == 0 {
-                format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx")
+                "POST /app HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx"
             } else {
-                format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n")
+                "GET /app HTTP/1.1\r\nHost: a\r\n\r\n"
             };
             batch.extend_from_slice(text.as_bytes());
         }
+        // The last one has no route in one batch of 200: serve-net ends the
+        // connection after a refusal.
+        let with_last = |path: &str| {
+            let last = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
+            [&batch[..], last.as_bytes()].concat()
+        };
+        let (batch, refused) = (with_last("/app"), with_last("/else"));
+        let sent = AtomicU64::new(0);
+        let connections = AtomicU64::new(0);
         let begun = Instant::now();
         std::thread::scope(|s| {
             for _ in 0..12 {
                 let _ = s.spawn(|| {
                     while h.stats().requests.started < ALL {
                         let mut c = TcpStream::connect(addr).expect("connect");
+                        let _ = connections.fetch_add(1, Ordering::Relaxed);
                         let long = Some(Duration::from_secs(20));
                         c.set_read_timeout(long).expect("timeout");
                         // Until the proxy ends the connection, or an answer
                         // that does not end comes: then the client leaves.
                         'connection: while h.stats().requests.started < ALL {
-                            if c.write_all(&batch).is_err() {
+                            let n = sent.fetch_add(1, Ordering::Relaxed);
+                            let batch = if n % 200 == 0 { &refused } else { &batch };
+                            if c.write_all(batch).is_err() {
                                 break;
                             }
                             let (mut got, mut buf) = (Vec::new(), [0u8; 16 * 1024]);
@@ -518,7 +535,9 @@ mod requests {
         let sum = |of: fn(&Attempts) -> u64| attempts.iter().map(of).sum::<u64>();
         let (started, n) = (sum(|a| a.started), r.started);
         eprintln!("account: {n} requests, {started} attempts, none unaccounted, {took:.1?}");
-        eprintln!("{r:?}\n{attempts:?}");
+        let connections = connections.into_inner();
+        eprintln!("{connections} connections, {r:?}\n{attempts:?}");
+        assert!(connections < 12_000, "{connections}: short of ports");
         assert!(r.started >= ALL && r.answered > ALL / 2);
         for (n, what) in [
             (r.refused, "refused"),

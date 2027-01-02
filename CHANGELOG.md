@@ -61,7 +61,7 @@
 - A server that answers an upgrade with something other than 101 has answered:
   this is neutral for its health, like a response over `max_response_body` or
   `max_response_head`, and like `Timeouts::total` running out once the server
-  has answered or while the client still sends.
+  has answered or for an upload past `request_buffer`.
 - A server that takes nothing of an upload for `write_idle` counts as failed.
   One that breaks off an upload does not, since it may have refused it.
 - The time a server has to take a piece of an upload starts with that piece,
@@ -98,6 +98,15 @@
   next change.
 - A live change that is refused no longer ends a `wait_drained` for a server
   that an earlier change removed.
+
+### Known gaps
+
+- `Proxy::serve` and `serve_with` give a request 30 s from its first byte to
+  the end of its body, serve-net's default, with no setting for it yet. A
+  longer upload gets a 408 or is cut off. A serve-net server of your own with
+  `Proxy::service` can allow up to an hour.
+- `Timeouts::total` also ends event streams and long downloads; give those a
+  pool without it.
 
 ---
 

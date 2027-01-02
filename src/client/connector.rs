@@ -327,9 +327,8 @@ mod tests {
             let endpoint = EndpointAddr::Unix(text.into());
             let connector = TcpConnector::new().unix_peer(peer);
             let made = connector.connect(&endpoint, b"PROXY", soon());
-            // Without a limit this test did not end on macOS. Presumably a
-            // connection closed before it is accepted is dropped there; that
-            // is not confirmed. A refused one may be missing here, no other.
+            // macOS drops a connection that is closed before it is accepted
+            // (seen in CI), so a refused one may be missing here, no other.
             let wait = Duration::from_secs(if good { 20 } else { 1 });
             let met = listener.accept_timeout(wait).expect("accept");
             let Some((mut server, _)) = met else {

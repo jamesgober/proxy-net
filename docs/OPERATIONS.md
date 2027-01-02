@@ -134,6 +134,13 @@ limit to `Limits::max_request_body`, and mount the proxy's service.
 A zero setting, or a read buffer outside its range, is refused with
 `ProxyError::Inbound`, which names the setting.
 
+**An upload has 30 s.** serve-net gives a request 30 s from its first byte to
+the end of its body (`request_timeout`), and `Inbound` has no setting for it
+yet. An upload that takes longer gets a 408 or is cut off, whatever the pool's
+timeouts say: 100 MB at 20 Mbit/s takes 40 s. For such uploads, run a serve-net
+server of your own with `Limits::request_timeout` (up to 1 h) and mount
+`Proxy::service` on it. Responses have no such limit.
+
 ### Why 192 of 256
 
 A worker serves one client, and the clients past the cap need workers too, to
@@ -267,6 +274,10 @@ extra connect for some `POST`s (I-3).
 | `total` | none; at least `connect` when set |
 | `tunnel_idle` (bridged WebSocket) | 300 s |
 
+`total` covers every attempt and the whole response. It also ends event streams
+and long downloads, so give those a pool without it. WebSockets ignore it.
+Without it a response lasts as long as bytes come.
+
 `Retry` (set with `Pool::retry`):
 
 | Setting | Default | Range |
@@ -341,7 +352,7 @@ What an operator sees:
   endpoint. 503s the proxy writes itself (`NoEndpoint`, `Breaker`), limit
   refusals, and client errors do not. Since 0.10 neither do a server that
   answers a WebSocket upgrade with something other than 101, `total` running
-  out once the server has answered or while the client still sends, and a
+  out once the server has answered or for an upload past `request_buffer`, and a
   server that breaks off an upload, since it may have refused it.
 - **Fast errors.** A 500 is an answer, so it does not count against an
   endpoint unless `Retry::on_status` lists it. But an endpoint that fails at
@@ -711,6 +722,9 @@ any other route is refused.
 - Toward a pool with TLS (`wss`) the certificate is verified before the
   upgrade is sent. The bridge's two threads share the TLS state under one
   lock: one lock per message and one copy of each record's plaintext (D-058).
+- A server that answers every upgrade with an error is not taken out for it
+  (0.10): an error is an answer, as for any request. Give servers of WebSockets
+  an active check whose path fails when the application behind it does.
 - Subprotocol names the upstream chooses are kept for the life of the process,
   at most 64 distinct names; past that an upgrade answers 502 (D-049).
 - permessage-deflate is not negotiated with either side (D-064).

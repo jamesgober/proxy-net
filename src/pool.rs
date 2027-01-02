@@ -1067,7 +1067,10 @@ impl Timeouts {
         self
     }
 
-    /// The whole exchange. Default: no bound.
+    /// The whole exchange, all attempts and the response included. It also
+    /// ends an event stream or a long download, so give those a pool without
+    /// it. A bridged WebSocket ignores it and has `tunnel_idle`. Default: no
+    /// bound; a response then lasts as long as bytes come.
     pub fn total(mut self, d: Duration) -> Timeouts {
         self.total = Some(d);
         self

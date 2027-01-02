@@ -411,6 +411,9 @@ fn test_nothing_arrives_after_empty_and_nothing_is_lost() {
                     while !stop.load(Ordering::SeqCst) {
                         asked += 1;
                         bad += usize::from(status(send(addr, "/")) != 200);
+                        // Each request is a connection, and Windows has
+                        // 16,384 ports for those that just ended too.
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                     (asked, bad)
                 })
@@ -444,6 +447,7 @@ fn test_nothing_arrives_after_empty_and_nothing_is_lost() {
             bad += m;
         }
         assert_eq!((late, bad), (0, 0), "of {asked} requests");
+        assert!(asked >= 200, "only {asked} requests");
     });
 }
 

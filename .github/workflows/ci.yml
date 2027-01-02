@@ -106,13 +106,14 @@ jobs:
       - name: Time to the full share
         run: cargo test --release --all-features --test full_share -- --nocapture
       # Ten million requests that end in every way, through the server: each
-      # must have its ending in the account. Then what the account costs a
-      # request: it must stay under 100 ns alone; with two threads it is
-      # printed (D-103).
+      # must have its ending in the account (D-103).
       - name: The account of ten million requests
-        run: |
-          cargo test --release --all-features --test account -- --ignored --nocapture
-          cargo test --release --all-features --lib cost_of_the_account -- --ignored --nocapture
+        run: cargo test --release --all-features --test account -- --ignored --nocapture
+      # What the account costs a request: under 100 ns alone; with two threads
+      # it is printed. A step of its own: on Windows only the last command of a
+      # step decides whether it passes.
+      - name: The cost of the account
+        run: cargo test --release --all-features --lib cost_of_the_account -- --ignored --nocapture
 
   loom:
     name: loom (model-checked concurrency)
