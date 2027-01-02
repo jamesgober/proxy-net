@@ -151,7 +151,7 @@ fn measure(name: &str, pool: impl Fn(Pool) -> Pool, rounds: usize) -> [Duration;
 
 #[test]
 fn test_a_restarted_server_gets_its_full_share() {
-    let off = Outlier::default().max_ejected(0);
+    let off = Outlier::default().max_unproven(0);
     let _ = measure("rule off", |p| p.outlier(off.clone()), 15);
     let _ = measure("rule on", |p| p, 15);
     let ramp = Duration::from_secs(4);

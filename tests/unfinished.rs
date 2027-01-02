@@ -327,6 +327,95 @@ fn test_requests_whose_client_leaves() {
     }
 }
 
+/// A client that leaves while its answer is on the way is the one thing that
+/// counts as `left`.
+#[test]
+fn test_a_client_that_leaves_a_download_is_counted_as_left() {
+    let up = Upstream::start(Speaks::Endless);
+    let running = up.proxy().serve("127.0.0.1:0").expect("serve");
+    let h = running.handle();
+    let addr = running.local_addr().expect("addr");
+    let mut c = client(addr, "GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    assert_eq!(answer(&mut c), "200");
+    drop(c);
+    up.ends_soon(&h, "left");
+    ends(&h, "left", |r, a| {
+        (r.started, r.left, r.failed, a.abandoned) == (1, 1, 0, 1)
+    });
+}
+
+/// An observer that panics at one point.
+struct Panics(&'static str);
+
+impl Panics {
+    fn at(&self, point: &str) {
+        assert_ne!(self.0, point, "planted");
+    }
+}
+
+impl proxy_net::Observer for Panics {
+    fn endpoint_picked(&self, _: &str, _: &proxy_net::EndpointAddr, attempt: u8) {
+        self.at(if attempt == 1 {
+            "picked"
+        } else {
+            "picked again"
+        });
+    }
+
+    fn response_head(&self, _: &proxy_net::EndpointAddr, _: u16, _: Duration) {
+        self.at("head");
+    }
+
+    fn finished(&self, _: &proxy_net::Finished<'_>) {
+        self.at("finished");
+    }
+}
+
+/// The application's own observer may panic anywhere: every request and
+/// attempt still has its ending, and nothing stays counted as running.
+#[test]
+fn test_an_observer_that_panics_leaves_nothing_without_an_ending() {
+    for at in ["nowhere", "picked", "picked again", "head", "finished"] {
+        for leaves in [false, true] {
+            let up = Upstream::start(Speaks::Endless);
+            // The first one breaks off once it has the request, so there is a
+            // second attempt.
+            let first = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let ends = first.local_addr().expect("addr");
+            std::thread::spawn(move || {
+                for s in first.incoming().flatten() {
+                    let _ = (&s).read(&mut [0u8; 4096]);
+                }
+            });
+            let running = ProxyBuilder::new()
+                .pool(
+                    "app",
+                    Pool::new([ends.to_string(), up.addr.to_string()])
+                        .balance(proxy_net::Balance::First)
+                        .timeouts(Timeouts::default().read_idle(Duration::from_secs(1))),
+                )
+                .observer(Panics(at))
+                .build()
+                .expect("build")
+                .serve("127.0.0.1:0")
+                .expect("serve");
+            let addr = running.local_addr().expect("addr");
+            let mut c = client(addr, "GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+            if !leaves {
+                let _ = answer(&mut c);
+            }
+            drop(c);
+            let until = Instant::now() + LONG;
+            while running.handle().stats().requests.started == 0 {
+                assert!(Instant::now() < until, "{at}: it never began");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let (r, _) = support::settled(&running.handle(), at);
+            assert_eq!(r.started, 1, "{at}");
+        }
+    }
+}
+
 #[test]
 fn test_uploads_that_go_wrong() {
     let chunks = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n30d40\r\n";

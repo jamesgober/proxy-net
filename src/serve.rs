@@ -514,6 +514,7 @@ impl ProxyService {
         let up = crate::ws::Upgrade {
             fields: head.headers().collect(),
             method: b"GET",
+            received: head.target(),
             target: target.as_bytes(),
             host: host_of(head),
             client: head.client().socket_addr(),
@@ -521,7 +522,7 @@ impl ProxyService {
             peer: head.client().peer(),
             hops: head.client().hops(),
         };
-        if !crate::ws::can_be_accepted(&up.fields) {
+        if !up.is_valid() {
             // serve-net refuses it in its own words; the upstream is not
             // asked at all.
             env.set_user_word(REFUSED);
@@ -809,7 +810,9 @@ impl HttpService for ProxyService {
             let i = slots.iter().position(|c| c.is(env))?;
             Some(slots.swap_remove(i))
         });
-        let verdict = match ended {
+        let verdict = match &ended {
+            // By reference: it is counted before the work drops, which
+            // calls the observer.
             Some(Current { work: Some(w), .. })
                 if finished.end != serve_net::RequestEnd::Replied =>
             {
@@ -830,6 +833,7 @@ impl HttpService for ProxyService {
             },
         };
         self.shared.counters.requests.end(verdict, finished.end);
+        drop(ended);
     }
 
     fn reads_replied_at(&self) -> bool {

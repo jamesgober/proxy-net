@@ -15,8 +15,8 @@ use super::spare;
 use crate::core::account::{Attempt, Reached, Then};
 use crate::core::{
     Action, BodyFacts, EndpointId, ErrorClass, Event, Exchange, FieldList, FieldSource,
-    ForwardFacts, LimitKind, Outcome, RefusalKind, Tick, Trial, is_idempotent, request_fields,
-    response_fields,
+    ForwardFacts, LimitKind, Outcome, RefusalKind, Tick, TimeoutKind, Trial, is_idempotent,
+    request_fields, response_fields,
 };
 #[cfg(feature = "serve")]
 use crate::observe::Verdict;
@@ -49,6 +49,19 @@ pub struct RequestParts {
     pub hops: u8,
     /// The request id to write when the request has none.
     pub request_id: Option<Box<[u8]>>,
+}
+
+/// The class of a response http-net refused. One over a limit of the proxy is
+/// not a malformed one.
+fn malformed(e: HttpError) -> ErrorClass {
+    match e {
+        HttpError::BodyTooLarge => ErrorClass::Limit(LimitKind::ResponseBody),
+        HttpError::HeadersTooLarge
+        | HttpError::TooManyHeaders
+        | HttpError::FieldLineTooLong
+        | HttpError::StartLineTooLong => ErrorClass::Limit(LimitKind::ResponseHead),
+        _ => ErrorClass::UpstreamProtocol,
+    }
 }
 
 /// The PROXY protocol header for one upstream connection. A client or
@@ -360,7 +373,9 @@ impl Forward {
             }
             return Ok(());
         }
-        // Streaming after the head went out.
+        // Streaming after the head went out. How long the client took for
+        // this piece is not the endpoint's time.
+        self.progress()?;
         let Some(conn) = self.conn.as_mut() else {
             return Err(self.fail(Failure::new(ErrorClass::UpstreamReset)));
         };
@@ -372,33 +387,72 @@ impl Forward {
         if !sent {
             return Err(self.fail(Failure::new(ErrorClass::Refused(RefusalKind::InvalidField))));
         }
-        let deadline = self.deadline;
-        let result = conn.io.send(&self.out, deadline);
+        let result = conn.io.send(&self.out, self.deadline);
         self.bytes_up += bytes.len() as u64;
-        let now = self.rt.tick();
-        let event = match result {
-            Ok(()) if last => Event::Sent,
-            Ok(()) => Event::Progress,
-            Err(ErrorClass::Timeout(_)) => Event::Tick,
-            Err(c) => Event::UpstreamFailed(c),
-        };
-        let at = now.max(self.tick_of(deadline));
-        let action = match self.exchange.as_mut() {
-            Some(ex) => ex.on(event, at),
-            None => Action::Nothing,
+        let action = match result {
+            Ok(()) if last => {
+                self.body_complete = true;
+                self.sent_at = Some(Instant::now());
+                self.event(Event::Sent)
+            }
+            Ok(()) => return Ok(()),
+            Err(ErrorClass::Timeout(_)) => self.timed_out(),
+            Err(class) => return Err(self.broke_off(class)),
         };
         match action {
-            Action::Send { deadline } | Action::Wait { deadline } => {
+            Action::Wait { deadline } => {
                 self.deadline = self.rt.instant(deadline);
-                if last {
-                    self.body_complete = true;
-                    self.sent_at = Some(Instant::now());
-                }
                 Ok(())
             }
-            Action::Fail { class, status } => Err(self.fail(Failure { class, status })),
+            a => Err(self.finish_failed(a)),
+        }
+    }
+
+    /// The endpoint ended the connection during an upload. One that refuses
+    /// an upload answers and closes, and after a failed send the answer
+    /// cannot be read: whether it failed is not known, so its health does not
+    /// count this.
+    fn broke_off(&mut self, class: ErrorClass) -> Failure {
+        self.fail(Failure::new(class))
+    }
+
+    /// Gives the endpoint its idle time again from now, unless the time for
+    /// the whole exchange is over.
+    fn progress(&mut self) -> Result<(), Failure> {
+        match self.event(Event::Progress) {
+            Action::Send { deadline } | Action::Relay { deadline } => {
+                self.deadline = self.rt.instant(deadline);
+                Ok(())
+            }
+            a @ Action::Fail { .. } => Err(self.finish_failed(a)),
             _ => Ok(()),
         }
+    }
+
+    /// Takes note of a response head that arrived.
+    fn head_arrived(&mut self, status: u16) -> Action {
+        let rt = Arc::clone(&self.rt);
+        let took = self.sent_at.map_or(Duration::ZERO, |at| at.elapsed());
+        self.answered_in = Some(took);
+        // First, so that the exchange and the account agree whatever an
+        // observer does.
+        let action = self.event(if self.unproven && (500..600).contains(&status) {
+            Event::UnprovenError(status)
+        } else {
+            Event::ResponseHead(status)
+        });
+        self.record_success();
+        if let (Some(id), Some(p)) = (self.endpoint, rt.pools.get(self.pool)) {
+            p.balancer.answered(id, status);
+        }
+        // The body may take long: the next one may try.
+        self.trial = None;
+        if let (Some(id), Some(cfg)) = (self.endpoint, rt.config.pool_at(self.pool)) {
+            if let Some(e) = cfg.endpoints().get(id.index()) {
+                rt.observer.response_head(e.addr(), status, took);
+            }
+        }
+        action
     }
 
     fn tick_of(&self, at: Instant) -> Tick {
@@ -525,34 +579,14 @@ impl Forward {
                         {
                             return Err(self.fail(f));
                         }
+                        Err(f) if !self.is_held() => return Err(self.broke_off(f.class)),
                         Err(f) => self.event(Event::UpstreamFailed(f.class)),
                     }
                 }
                 Action::Wait { deadline } => {
                     self.deadline = rt.instant(deadline);
                     match self.read_head() {
-                        Ok(status) => {
-                            let took = self.sent_at.map_or(Duration::ZERO, |at| at.elapsed());
-                            self.answered_in = Some(took);
-                            self.record_success();
-                            if let (Some(id), Some(p)) = (self.endpoint, rt.pools.get(self.pool)) {
-                                p.balancer.answered(id, status);
-                            }
-                            // The body may take long: the next one may try.
-                            self.trial = None;
-                            if let (Some(id), Some(cfg)) =
-                                (self.endpoint, rt.config.pool_at(self.pool))
-                            {
-                                if let Some(e) = cfg.endpoints().get(id.index()) {
-                                    rt.observer.response_head(e.addr(), status, took);
-                                }
-                            }
-                            self.event(if self.unproven && (500..600).contains(&status) {
-                                Event::UnprovenError(status)
-                            } else {
-                                Event::ResponseHead(status)
-                            })
-                        }
+                        Ok(status) => self.head_arrived(status),
                         Err(ErrorClass::Timeout(_)) => self.timed_out(),
                         Err(c) => self.event(Event::UpstreamFailed(c)),
                     }
@@ -873,7 +907,7 @@ impl Forward {
                 Ok(ClientEvent::Closed) => return Err(ErrorClass::UpstreamReset),
                 Ok(_) => {}
                 Err(HttpError::UnexpectedEof) if !got_any => return Err(ErrorClass::UpstreamReset),
-                Err(_) => return Err(ErrorClass::UpstreamProtocol),
+                Err(e) => return Err(malformed(e)),
             }
         }
     }
@@ -890,6 +924,10 @@ impl Forward {
         if self.over {
             return Ok(true);
         }
+        // How long the client took since the last piece is not the
+        // endpoint's time. One call waits for the endpoint once at most
+        // before it returns a piece.
+        self.progress()?;
         let limit = self.rt.config.limits().max_response_body_value();
         loop {
             let deadline = self.deadline;
@@ -909,7 +947,6 @@ impl Forward {
                         )));
                         return Err(self.finish_failed(a));
                     }
-                    let _ = self.event(Event::Progress);
                     if out.len() >= max {
                         return Ok(false);
                     }
@@ -950,8 +987,8 @@ impl Forward {
                     return Err(self.finish_failed(a));
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    let a = self.event(Event::UpstreamFailed(ErrorClass::UpstreamProtocol));
+                Err(e) => {
+                    let a = self.event(Event::UpstreamFailed(malformed(e)));
                     return Err(self.finish_failed(a));
                 }
             }
@@ -1019,7 +1056,14 @@ impl Forward {
             self.answered_in = self.sent_at.map(|at| at.elapsed());
         }
         if let (Some(id), Some(p)) = (self.endpoint, self.rt.pools.get(self.pool)) {
-            let outcome = Outcome::from(class);
+            let outcome = match class {
+                // The endpoint had answered, or the client was still
+                // sending: the time may have been the client's.
+                ErrorClass::Timeout(TimeoutKind::Total) if !self.waited_for_it() => {
+                    Outcome::Neutral
+                }
+                class => Outcome::from(class),
+            };
             if outcome == Outcome::Failure {
                 p.balancer.distrust(id);
             }
@@ -1028,6 +1072,16 @@ impl Forward {
             }
         }
         self.unbalance();
+    }
+
+    /// True when the endpoint had the request at once and had not answered:
+    /// all the time was its own.
+    fn waited_for_it(&self) -> bool {
+        self.is_held() && !self.exchange.as_ref().is_some_and(Exchange::relayed)
+    }
+
+    fn is_held(&self) -> bool {
+        self.exchange.as_ref().is_some_and(Exchange::is_held)
     }
 
     /// Ends this attempt in the endpoint's account, before its count goes

@@ -3,8 +3,8 @@
 
 #![cfg(proxy_net_loom)]
 
-use loom::sync::Arc;
 use loom::sync::atomic::{AtomicU32, Ordering};
+use loom::sync::{Arc, Mutex};
 use loom::thread;
 use proxy_net::core::{Balancer, EndpointId, HealthTable, Outcome, RetryBudget, Tick};
 use proxy_net::{Balance, Outlier, Pool, PoolConfig, ProxyBuilder, Retry};
@@ -104,6 +104,38 @@ fn loom_an_empty_endpoint_stays_empty() {
             assert!(!entered, "a request started after the endpoint was empty");
         }
         assert_eq!(b.drained(id), Some((u32::from(entered), 0)));
+    });
+}
+
+/// An endpoint comes back while another one is ejected, as the runtime does
+/// it: each changes the health and then works out the eligible endpoints,
+/// one at a time. Whoever is last has seen both changes.
+#[test]
+fn loom_a_restore_and_an_ejection_are_both_seen() {
+    loom::model(|| {
+        let three = Pool::new(["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"]);
+        let p = config(three.outlier(Outlier::default().consecutive_failures(1)));
+        let b = Arc::new(Balancer::new(&p));
+        let h = Arc::new(HealthTable::new(&p));
+        let one = Arc::new(Mutex::new(()));
+        let _ = h.drain(EndpointId(0));
+        let _ = b.refresh(&h);
+        let ejects = {
+            let (b, h, one) = (Arc::clone(&b), Arc::clone(&h), Arc::clone(&one));
+            thread::spawn(move || {
+                let _ = h.record(EndpointId(1), Outcome::Failure, Tick(0));
+                let _held = one.lock().expect("lock");
+                let _ = b.refresh(&h);
+            })
+        };
+        let _ = h.restore(EndpointId(0));
+        {
+            let _held = one.lock().expect("lock");
+            let _ = b.refresh(&h);
+        }
+        ejects.join().expect("join");
+        let eligible = [0, 1, 2].map(|i| b.is_eligible(EndpointId(i)));
+        assert_eq!(eligible, [true, false, true]);
     });
 }
 

@@ -26,6 +26,8 @@ pub(crate) struct PoolRuntime {
     pub balancer: Balancer,
     pub health: HealthTable,
     pub budget: RetryBudget,
+    /// Held while the eligible endpoints are worked out from the health.
+    refresh: Mutex<()>,
     pub conns: Box<[Arc<EndpointConns>]>,
     pub connector: Arc<dyn Connector>,
     /// Per endpoint, the adaptive concurrency limit when the pool has one.
@@ -214,15 +216,6 @@ impl Runtime {
                 });
                 // An endpoint a live change adds to a running pool ramps up
                 // like one that comes back.
-                if carried.is_none() {
-                    if let Some(r) = previous
-                        .iter()
-                        .flat_map(|r| &r.removed)
-                        .find(|r| *r.pool == *p.name() && r.addr == *e.addr())
-                    {
-                        balancer.adopt_count(EndpointId(j as u16), &r.count);
-                    }
-                }
                 if carried.is_none() && old.is_some() {
                     balancer.distrust(EndpointId(j as u16));
                     if !p.slow_start().is_zero() {
@@ -255,6 +248,7 @@ impl Runtime {
                 balancer,
                 health,
                 budget,
+                refresh: Mutex::new(()),
                 conns: conns.into_boxed_slice(),
                 connector,
                 #[cfg(all(feature = "tls", feature = "ws"))]
@@ -322,6 +316,22 @@ impl Runtime {
         Some((p, EndpointId(i as u16)))
     }
 
+    /// Continues the counts of endpoints that an earlier change removed and
+    /// this configuration has again. Called once it is certain that this one
+    /// takes over: it ends their drain.
+    fn adopt_removed(&mut self, previous: &Runtime) {
+        for r in &previous.removed {
+            let Some((p, id)) = self.find(&r.pool, &r.addr) else {
+                continue;
+            };
+            let balancer = &mut self.pools[p].balancer;
+            balancer.adopt_count(id, &r.count);
+            if previous.config.pool(&r.pool).is_some() {
+                balancer.distrust(id);
+            }
+        }
+    }
+
     /// Gives the connections and limits carried over from the runtime before
     /// this one the caps of this configuration. Called once it is certain
     /// that this one takes over.
@@ -372,12 +382,20 @@ impl Runtime {
                 EndpointState::Ejected { .. } | EndpointState::Unhealthy
             )
             || t.from == EndpointState::Draining;
+        // With active checks, traffic begins once they passed and not when
+        // the drain ended or the endpoint was added.
+        let begins = t.from == EndpointState::Unknown
+            && t.to == EndpointState::Healthy
+            && rt.balancer.is_unproven(t.endpoint);
         if back {
             rt.balancer.distrust(t.endpoint);
-            if !cfg.slow_start().is_zero() {
-                rt.balancer.start_ramp(t.endpoint, self.tick());
-            }
         }
+        if (back || begins) && !cfg.slow_start().is_zero() {
+            rt.balancer.start_ramp(t.endpoint, self.tick());
+        }
+        // One at a time: a refresh that read the health before this change
+        // must not store its result after this one.
+        let _one = rt.refresh.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = rt.balancer.refresh(&rt.health);
     }
 
@@ -511,15 +529,17 @@ impl Shared {
     fn swap(&self, builder: ProxyBuilder) -> Result<(Arc<Runtime>, Drains), crate::ConfigError> {
         let config = builder.clone().config()?;
         let old = self.runtime();
-        let next = Arc::new(Runtime::new(
+        let mut next = Runtime::new(
             config,
             self.connector.as_ref(),
             Arc::clone(&self.observer),
             Arc::clone(&self.counters),
             Some(&old),
             self.listener.get().copied(),
-        )?);
+        )?;
+        next.adopt_removed(&old);
         next.apply_caps();
+        let next = Arc::new(next);
         // A drain lasts while the endpoint is configured: one the new
         // configuration no longer has is forgotten, so adding it back later
         // starts it fresh (D-082).
@@ -671,4 +691,51 @@ fn mark_drained(
         c.drain();
     }
     Some(began)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::observe::NoObserver;
+    use crate::{HealthCheck, Pool};
+
+    fn runtime(pool: Pool) -> Runtime {
+        let config = ProxyBuilder::new().pool("app", pool).config();
+        Runtime::new(
+            config.expect("config"),
+            None,
+            Arc::new(NoObserver),
+            Arc::default(),
+            None,
+            None,
+        )
+        .expect("runtime")
+    }
+
+    /// With active checks a server that came back takes traffic only once it
+    /// passed them: the slow start begins then.
+    #[test]
+    fn test_slow_start_begins_with_the_traffic() {
+        let slow = Duration::from_millis(20);
+        let pool = Pool::new(["10.0.0.1:80", "10.0.0.2:80"]).slow_start(slow);
+        let rt = runtime(pool.health(HealthCheck::tcp().rise(1)));
+        let id = EndpointId(0);
+        let p = &rt.pools[0];
+        let passes = || {
+            let t = p.health.check_result(id, true, rt.tick());
+            rt.changed(0, t.expect("healthy"));
+        };
+        // Configured from the start: no slow start.
+        passes();
+        assert_eq!(p.balancer.ramp(id), 100);
+        rt.changed(0, p.health.drain(id).expect("drains"));
+        rt.changed(0, p.health.restore(id).expect("back"));
+        // The checks take longer than the slow start.
+        std::thread::sleep(slow);
+        let _ = p.balancer.update_ramps(rt.tick(), slow);
+        passes();
+        assert_eq!(p.balancer.ramp(id), 10);
+    }
 }

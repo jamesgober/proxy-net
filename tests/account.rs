@@ -12,9 +12,7 @@ use std::time::Instant;
 
 use proxy_net::client::{Connector, RequestParts, UpstreamIo};
 use proxy_net::core::{BodyFacts, ErrorClass, TimeoutKind};
-use proxy_net::{
-    Attempts, Endpoint, EndpointAddr, Limits, Outlier, Pool, Proxy, ProxyBuilder, Retry,
-};
+use proxy_net::{Attempts, Endpoint, EndpointAddr, Limits, Pool, Proxy, ProxyBuilder, Retry};
 
 /// What the next connection does.
 #[derive(Clone, Copy, Debug)]
@@ -241,102 +239,22 @@ fn test_a_live_change_keeps_the_account() {
     assert_eq!(attempts.iter().map(|a| a.lost).sum::<u64>(), 1);
 }
 
-/// Ten million requests that end in every way there is, from four threads on
-/// one proxy: each has one ending and none is unaccounted. Run in release:
-/// `cargo test --release --test account -- --ignored --nocapture`.
-#[test]
-#[ignore = "long"]
-fn test_ten_million_requests_have_their_endings() {
-    use Does::{Answers, BreaksOff, Endless, Garbage, Resets, Silent};
-
-    /// A server that does the next thing each time, out of step with the
-    /// requests.
-    struct Varied(std::sync::atomic::AtomicU64);
-    impl Connector for Varied {
-        fn connect(
-            &self,
-            _: &EndpointAddr,
-            _: &[u8],
-            _: Instant,
-        ) -> Result<Box<dyn UpstreamIo>, ErrorClass> {
-            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60 {
-                0 => Err(ErrorClass::Connect),
-                1 => Ok(Box::new(Io(Resets, false))),
-                2 => Ok(Box::new(Io(Silent, false))),
-                3 => Ok(Box::new(Io(Garbage, false))),
-                4 => Ok(Box::new(Io(BreaksOff, false))),
-                5 | 6 => Ok(Box::new(Io(Endless, false))),
-                7 | 8 => Ok(Box::new(Io(Answers(503), false))),
-                9 => Ok(Box::new(Io(Answers(500), false))),
-                _ => Ok(Box::new(Io(Answers(200), false))),
-            }
-        }
-    }
-    const EACH: u64 = 2_500_000;
-    let retry = Retry::default()
-        .attempts(3)
-        .on_status(&[503])
-        .budget(100, 1000);
-    let proxy = ProxyBuilder::new()
-        .pool(
-            "app",
-            Pool::new(["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"])
-                .retry(retry)
-                .outlier(Outlier::default().consecutive_failures(0)),
-        )
-        .connector(Varied(std::sync::atomic::AtomicU64::new(0)))
-        .build()
-        .expect("build");
-    let begun = Instant::now();
-    std::thread::scope(|s| {
-        for t in 0..4u64 {
-            let proxy = &proxy;
-            let _ = s.spawn(move || {
-                for i in 0..EACH {
-                    let post = (i + t) % 3 == 0;
-                    let parts = RequestParts {
-                        method: if post { "POST" } else { "GET" }.into(),
-                        target: "/".into(),
-                        host: b"a.test".as_slice().into(),
-                        ..RequestParts::default()
-                    };
-                    let mut f = proxy.forward(0, parts).expect("route");
-                    if f.push_body(b"", true).is_err() || i % 11 == 0 {
-                        continue;
-                    }
-                    let mut out = Vec::new();
-                    if f.response().is_ok() {
-                        // The endless ones are left after a few reads.
-                        for _ in 0..4 {
-                            out.clear();
-                            if !matches!(f.read_body(&mut out, 1), Ok(false)) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    let took = begun.elapsed();
-    let (_, attempts) = support::settled(&proxy.handle(), "ten million");
-    let started: u64 = attempts.iter().map(|a| a.started).sum();
-    eprintln!("account: 10000000 requests, {started} attempts, none unaccounted, {took:.1?}");
-    eprintln!("{attempts:?}");
-    assert!(started > 9_000_000);
-}
-
 /// Requests over real sockets.
 #[cfg(feature = "serve")]
 mod requests {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
-    use proxy_net::{Limits, Pool, ProxyBuilder, Retry, Route, Timeouts};
+    use proxy_net::client::{Connector, UpstreamIo};
+    use proxy_net::core::ErrorClass;
+    use proxy_net::{
+        Attempts, EndpointAddr, Inbound, Limits, Outlier, Pool, ProxyBuilder, Retry, Route,
+        Timeouts,
+    };
 
-    use super::support;
+    use super::{Does, Io, support};
 
     /// An upstream that answers every connection with `text` and ends it.
     fn upstream(text: &'static str) -> SocketAddr {
@@ -482,5 +400,137 @@ mod requests {
         let (r, attempts) = support::settled(&running.handle(), "declined");
         assert_eq!((r.started, r.failed), (1, 1), "{r:?}");
         assert_eq!((attempts[0].started, attempts[0].cut), (1, 1));
+    }
+
+    /// A server that does the next thing each time, out of step with the
+    /// requests. What ends the client's connection is rare, so that the
+    /// system does not run out of ports.
+    struct Varied(AtomicU64);
+
+    impl Connector for Varied {
+        fn connect(
+            &self,
+            _: &EndpointAddr,
+            _: &[u8],
+            _: Instant,
+        ) -> Result<Box<dyn UpstreamIo>, ErrorClass> {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            let n = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52;
+            let does = match (n, n >> 8) {
+                (0, _) => Does::BreaksOff,
+                (1, _) => Does::Endless,
+                (_, 0) => return Err(ErrorClass::Connect),
+                (_, 1) => Does::Resets,
+                (_, 2) => Does::Silent,
+                (_, 3) => Does::Garbage,
+                (_, 4 | 5) => Does::Answers(503),
+                (_, 6) => Does::Answers(500),
+                _ => Does::Answers(200),
+            };
+            Ok(Box::new(Io(does, false)))
+        }
+    }
+
+    /// Where the whole answer that begins at `at` ends.
+    fn take(got: &[u8], at: usize) -> Option<usize> {
+        let head = got[at..].windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let text = String::from_utf8_lossy(&got[at..at + head]).to_ascii_lowercase();
+        let (_, length) = text.split_once("content-length: ")?;
+        let length: usize = length.split('\r').next()?.parse().ok()?;
+        let end = at + head + length;
+        (got.len() >= end).then_some(end)
+    }
+
+    /// Ten million requests through the server that end in every way there
+    /// is: each request and each attempt has one ending, and none is
+    /// unaccounted. Run in release:
+    /// `cargo test --release --test account -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "long"]
+    fn test_ten_million_requests_have_their_endings() {
+        const ALL: u64 = 10_000_000;
+        const AT_ONCE: usize = 50;
+        let retry = Retry::default()
+            .attempts(3)
+            .on_status(&[503])
+            .budget(100, 1000);
+        let running = ProxyBuilder::new()
+            .pool(
+                "app",
+                Pool::new(["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"])
+                    .retry(retry)
+                    .outlier(Outlier::default().consecutive_failures(0)),
+            )
+            .route(Route::any().path("/app").to("app"))
+            .connector(Varied(AtomicU64::new(0)))
+            .build()
+            .expect("build")
+            .serve_with("127.0.0.1:0", Inbound::new().workers(64).max_per_source(64))
+            .expect("serve");
+        let addr = running.local_addr().expect("addr");
+        let h = running.handle();
+        // Every eleventh is an upload, every thirteenth has no route.
+        let mut batch = Vec::new();
+        for i in 1..=AT_ONCE {
+            let path = if i % 13 == 0 { "/else" } else { "/app" };
+            let text = if i % 11 == 0 {
+                format!("POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx")
+            } else {
+                format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n")
+            };
+            batch.extend_from_slice(text.as_bytes());
+        }
+        let begun = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                let _ = s.spawn(|| {
+                    while h.stats().requests.started < ALL {
+                        let mut c = TcpStream::connect(addr).expect("connect");
+                        let long = Some(Duration::from_secs(20));
+                        c.set_read_timeout(long).expect("timeout");
+                        // Until the proxy ends the connection, or an answer
+                        // that does not end comes: then the client leaves.
+                        'connection: while h.stats().requests.started < ALL {
+                            if c.write_all(&batch).is_err() {
+                                break;
+                            }
+                            let (mut got, mut buf) = (Vec::new(), [0u8; 16 * 1024]);
+                            let (mut at, mut answers) = (0, 0);
+                            while answers < AT_ONCE {
+                                match c.read(&mut buf) {
+                                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                                    _ => break 'connection,
+                                }
+                                while let Some(end) = take(&got, at) {
+                                    (at, answers) = (end, answers + 1);
+                                }
+                                if got.len() - at > 20_000 {
+                                    break 'connection;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let took = begun.elapsed();
+        let (r, attempts) = support::settled(&h, "ten million");
+        let sum = |of: fn(&Attempts) -> u64| attempts.iter().map(of).sum::<u64>();
+        let (started, n) = (sum(|a| a.started), r.started);
+        eprintln!("account: {n} requests, {started} attempts, none unaccounted, {took:.1?}");
+        eprintln!("{r:?}\n{attempts:?}");
+        assert!(r.started >= ALL && r.answered > ALL / 2);
+        for (n, what) in [
+            (r.refused, "refused"),
+            (r.failed, "failed"),
+            (r.left, "left"),
+            (sum(|a| a.cut), "cut"),
+            (sum(|a| a.repeated), "repeated"),
+            (sum(|a| a.lost), "lost"),
+            (sum(|a| a.unsent), "unsent"),
+            (sum(|a| a.abandoned), "abandoned"),
+        ] {
+            assert!(n > 0, "{what}: {r:?} {attempts:?}");
+        }
     }
 }

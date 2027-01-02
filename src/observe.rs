@@ -222,6 +222,8 @@ pub struct Requests {
     /// The whole answer went out, whatever its status; a WebSocket opened.
     pub answered: u64,
     /// Turned away by the proxy or the inbound server; no endpoint was asked.
+    /// Not the same as [`ProxyStats::refused`], which has only what the proxy
+    /// refused by itself.
     pub refused: u64,
     /// The client got an error from the proxy or the inbound server, or an
     /// answer cut short with its connection closed. A request body that is
@@ -375,5 +377,59 @@ impl crate::config::ProxyBuilder {
     ) -> crate::config::ProxyBuilder {
         self.extras_mut().connector = Some(std::sync::Arc::new(connector));
         self
+    }
+}
+
+#[cfg(all(test, feature = "serve"))]
+mod tests {
+    use serve_net::RequestEnd as End;
+
+    use super::*;
+
+    #[test]
+    fn test_every_verdict_and_end_have_one_counter() {
+        use Verdict::{Answered, Failed, Left, Missing, Passed, Refused};
+        let all = [
+            (Answered, End::Replied, "answered"),
+            (Answered, End::Upgraded, "answered"),
+            (Answered, End::PeerGone, "left"),
+            (Answered, End::TimedOut, "failed"),
+            (Answered, End::Killed, "failed"),
+            (Answered, End::ServicePanic, "failed"),
+            (Refused, End::Replied, "refused"),
+            (Refused, End::PeerGone, "left"),
+            (Refused, End::Drained, "failed"),
+            (Refused, End::Upgraded, "unaccounted"),
+            (Failed, End::Replied, "failed"),
+            (Failed, End::Dropped, "failed"),
+            (Failed, End::PeerGone, "left"),
+            (Failed, End::Upgraded, "unaccounted"),
+            (Left, End::PeerGone, "left"),
+            (Left, End::Replied, "unaccounted"),
+            (Passed, End::Shed, "refused"),
+            (Passed, End::Denied, "refused"),
+            (Passed, End::Drained, "failed"),
+            (Passed, End::PeerGone, "left"),
+            (Passed, End::Replied, "unaccounted"),
+            (Missing, End::Replied, "unaccounted"),
+            (Missing, End::PeerGone, "unaccounted"),
+            (Missing, End::ServicePanic, "failed"),
+        ];
+        for (verdict, end, name) in all {
+            let what = format!("{verdict:?} {end:?}");
+            let c = RequestCounts::default();
+            c.end(verdict, end);
+            let counts = [
+                (&c.answered, "answered"),
+                (&c.refused, "refused"),
+                (&c.failed, "failed"),
+                (&c.left, "left"),
+                (&c.unaccounted, "unaccounted"),
+            ];
+            for (counter, of) in counts {
+                let n = counter.load(Ordering::Relaxed);
+                assert_eq!(n, u64::from(of == name), "{what}: {of}");
+            }
+        }
     }
 }

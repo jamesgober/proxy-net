@@ -105,9 +105,10 @@ jobs:
       # (the numbers in docs/OPERATIONS.md).
       - name: Time to the full share
         run: cargo test --release --all-features --test full_share -- --nocapture
-      # Ten million requests that end in every way: each must have its ending
-      # in the account. Then what the account costs a request: it must
-      # stay under 100 ns alone; with two threads it is printed (D-103).
+      # Ten million requests that end in every way, through the server: each
+      # must have its ending in the account. Then what the account costs a
+      # request: it must stay under 100 ns alone; with two threads it is
+      # printed (D-103).
       - name: The account of ten million requests
         run: |
           cargo test --release --all-features --test account -- --ignored --nocapture

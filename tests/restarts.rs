@@ -224,6 +224,38 @@ fn test_requests_from_before_a_change_are_counted() {
     assert_eq!(status(client), 200);
 }
 
+/// A change that is refused changes nothing, also for an endpoint that an
+/// earlier one removed: who waits for its end goes on waiting.
+#[cfg(feature = "tls")]
+#[test]
+fn test_a_refused_change_does_not_end_a_wait() {
+    let (up, other) = (Upstream::start(), Upstream::start());
+    let (_p, h, addr) = serve(Pool::new([up.addr.to_string()]));
+    let client = send(addr, "/slow");
+    until("the request arrived", || up.served() == 1);
+    assert!(h.drain_endpoint("app", &up.name()));
+    let waiting = {
+        let (h, name) = (h.clone(), up.name());
+        std::thread::spawn(move || h.wait_drained("app", &name, LONG))
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    h.set_endpoints("app", &[other.endpoint()]).expect("remove");
+    let both = [up.addr.to_string(), other.addr.to_string()];
+    let bad = proxy_net::UpstreamTls::new().roots_pem(b"no certificate");
+    let refused = ProxyBuilder::new()
+        .pool("app", Pool::new(both))
+        .pool("bad", Pool::new(["10.0.0.1:443"]).tls(bad))
+        .route(Route::any().path("/bad").to("bad"))
+        .route(Route::any().to("app"));
+    let e = h.reload(refused).expect_err("refused").to_string();
+    assert!(e.contains("root certificates"), "{e}");
+    std::thread::sleep(Duration::from_millis(50));
+    up.go.store(true, Ordering::SeqCst);
+    let end = waiting.join().expect("join");
+    assert!(matches!(end, Drained::Empty { .. }), "{end:?}");
+    assert_eq!(status(client), 200);
+}
+
 #[test]
 fn test_an_endpoint_removed_while_waiting_is_followed_to_its_end() {
     let (up, other) = (Upstream::start(), Upstream::start());

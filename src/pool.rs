@@ -787,6 +787,7 @@ pub struct Outlier {
     max_ejection: Duration,
     max_ejected_percent: u8,
     panic_below_percent: u8,
+    max_unproven_percent: u8,
 }
 
 impl Default for Outlier {
@@ -797,6 +798,7 @@ impl Default for Outlier {
             max_ejection: Duration::from_secs(300),
             max_ejected_percent: 50,
             panic_below_percent: 50,
+            max_unproven_percent: 50,
         }
     }
 }
@@ -836,6 +838,21 @@ impl Outlier {
         self
     }
 
+    /// The most of a pool that may be unproven before it is balanced as if
+    /// all were proven, in percent (0.10). A server that was added live, came
+    /// back, or failed is unproven until it gave five good answers, and gets
+    /// only requests that can be sent again meanwhile. 0 turns that off.
+    /// Default 50.
+    ///
+    /// ```
+    /// let o = proxy_net::Outlier::default().max_unproven(0);
+    /// assert_eq!(o.max_unproven_value(), 0);
+    /// ```
+    pub fn max_unproven(mut self, percent: u8) -> Outlier {
+        self.max_unproven_percent = percent;
+        self
+    }
+
     /// The failure count.
     pub fn consecutive_value(&self) -> u16 {
         self.consecutive
@@ -856,6 +873,11 @@ impl Outlier {
         self.max_ejected_percent
     }
 
+    /// The most of a pool that may be unproven, in percent.
+    pub fn max_unproven_value(&self) -> u8 {
+        self.max_unproven_percent
+    }
+
     /// The panic threshold, in percent.
     pub fn panic_below_value(&self) -> u8 {
         self.panic_below_percent
@@ -874,6 +896,9 @@ impl Outlier {
         }
         if self.panic_below_percent > 100 {
             return limit("outlier.panic_below");
+        }
+        if self.max_unproven_percent > 100 {
+            return limit("outlier.max_unproven");
         }
         Ok(())
     }
@@ -1415,6 +1440,12 @@ x-b: smuggled",
             reason(base().outlier(Outlier::default().max_ejection(Duration::from_secs(1)))),
             ConfigReason::Limit {
                 field: "outlier.max_ejection"
+            }
+        );
+        assert_eq!(
+            reason(base().outlier(Outlier::default().max_unproven(101))),
+            ConfigReason::Limit {
+                field: "outlier.max_unproven"
             }
         );
         assert_eq!(

@@ -263,6 +263,13 @@ impl Exchange {
         self.idempotent && self.replayable
     }
 
+    /// True when the whole body is held, so that no endpoint waits for the
+    /// client.
+    #[cfg(feature = "client")]
+    pub(crate) fn is_held(&self) -> bool {
+        self.replayable
+    }
+
     /// The last failure, if any.
     pub fn last_failure(&self) -> Option<ErrorClass> {
         self.last
@@ -302,7 +309,8 @@ impl Exchange {
     fn arm(&mut self, now: Tick, d: Duration, kind: TimeoutKind) -> Tick {
         let at = now.after(d);
         self.deadline = Some((at, kind));
-        at
+        // No single wait goes past the time for the whole exchange.
+        self.total.map_or(at, |total| at.min(total))
     }
 
     fn fail(&mut self, class: ErrorClass) -> Action {
@@ -344,7 +352,7 @@ impl Exchange {
         // Before the time limit is looked at: what happened has happened.
         #[cfg(feature = "client")]
         match event {
-            Event::Picked(_) => self.reached = Reached::Nothing,
+            Event::Picked(_) | Event::RetryGranted => self.reached = Reached::Nothing,
             Event::ResponseHead(_) | Event::UnprovenError(_) => self.reached = Reached::Head,
             Event::ResponseEnd { .. } => self.reached = Reached::Whole,
             _ => {}

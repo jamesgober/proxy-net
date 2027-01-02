@@ -464,7 +464,7 @@ impl Balancer {
             panic_below: u32::from(pool.outlier().panic_below_value()),
             marks: Arc::new(AtomicU64::new(1)),
             settled: AtomicU64::new(0),
-            max_unproven: u32::from(pool.outlier().max_ejected_value()),
+            max_unproven: u32::from(pool.outlier().max_unproven_value()),
             request_key: [
                 u64::from_le_bytes([
                     key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
@@ -576,7 +576,7 @@ impl Balancer {
     /// held), and a retry, go to proven endpoints. Until its first good
     /// answer an unproven endpoint gets one request at a time. The rule steps
     /// aside when no proven endpoint is left, when more of the pool than
-    /// `Outlier::max_ejected` is unproven, and for an endpoint that got no
+    /// `Outlier::max_unproven` is unproven, and for an endpoint that got no
     /// repeatable request for 10 seconds. `now` is called only while an
     /// endpoint is unproven.
     ///

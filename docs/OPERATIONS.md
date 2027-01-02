@@ -262,7 +262,7 @@ extra connect for some `POST`s (I-3).
 |---|---|
 | `connect` (TLS included) | 5 s |
 | `response_head` (request sent to response head) | 60 s |
-| `read_idle` (between reads) | 60 s |
+| `read_idle` (between reads; a client that reads slowly does not use it up) | 60 s |
 | `write_idle` (a write making no progress) | 60 s |
 | `total` | none; at least `connect` when set |
 | `tunnel_idle` (bridged WebSocket) | 300 s |
@@ -329,6 +329,7 @@ the address the origin trusts (D-086).
 | `max_ejection` | 300 s | the cap |
 | `max_ejected` | 50% | most of a pool ejected at once |
 | `panic_below` | 50% | below this share of healthy endpoints, balance over all of them; 0 turns it off |
+| `max_unproven` (0.10) | 50% | most of a pool unproven before the rule for unproven servers steps aside; 0 turns the rule off |
 
 What an operator sees:
 
@@ -338,7 +339,10 @@ What an operator sees:
 - **What counts.** Connect, TLS, reset, protocol, desync, and timeout
   failures, and statuses listed in `Retry::on_status`, count against an
   endpoint. 503s the proxy writes itself (`NoEndpoint`, `Breaker`), limit
-  refusals, and client errors do not.
+  refusals, and client errors do not. Since 0.10 neither do a server that
+  answers a WebSocket upgrade with something other than 101, `total` running
+  out once the server has answered or while the client still sends, and a
+  server that breaks off an upload, since it may have refused it.
 - **Fast errors.** A 500 is an answer, so it does not count against an
   endpoint unless `Retry::on_status` lists it. But an endpoint that fails at
   once always looks idle, and least connections and power of two choices would
@@ -360,10 +364,10 @@ What an operator sees:
     retry budget. Without budget the client gets the server's own answer.
 
   The rule steps aside when no proven server is left, when a larger share of
-  the pool than `Outlier::max_ejected` (default 50%) is unproven, and for a
+  the pool than `Outlier::max_unproven` (default 50%) is unproven, and for a
   server that got no request it could be tried with for 10 seconds. So a pool
-  of one server never notices it. `max_ejected(0)` turns it off, and ejection
-  with it. Servers in the configuration at the start count as proven.
+  of one server never notices it. `max_unproven(0)` turns it off. Servers in
+  the configuration at the start count as proven.
 
   What it cannot see: a server that answers five reads well and fails uploads.
   With consistent hashing, a key's uploads go to the next server while its own
@@ -403,7 +407,8 @@ comes back from ejection or an unhealthy state, or that a live change adds to
 a running pool, takes a growing share of its turns over `ramp`, from a tenth
 to all of them (D-051). Round robin, least connections, and power of two
 choices honour it; consistent hashing does not, since it would move keys. It
-costs one atomic load per pick of a ramping endpoint. `EndpointHealth::ramp`
+costs one atomic load per pick of a ramping endpoint. In a pool with active
+checks the ramp begins when the endpoint has passed them (0.10). `EndpointHealth::ramp`
 reports the share in percent (100 when not ramping).
 
 ---
@@ -524,7 +529,7 @@ clients, and three uploads in ten requests, all on one machine; the median of
 |---|---|---|---|---|
 | no slow start | 0.7 ms (0.2 to 1.4) | 5.7 ms (3.9 to 333) | 20 ms (12 to 359) | 40 ms (17 to 736) |
 | `slow_start` of 4 s | 2.5 s (2.2 to 2.6) | 2.6 s (2.6 to 2.8) | 2.4 s (2.4 to 2.5) | 2.5 s (2.3 to 2.7) |
-| no slow start, `max_ejected(0)` | 0.5 ms (0.2 to 1.6) | 1.6 ms (0.2 to 305) | 2.8 ms (0.7 to 606) | 5.5 ms (1.0 to 542) |
+| no slow start, `max_unproven(0)` | 0.5 ms (0.2 to 1.6) | 1.6 ms (0.2 to 305) | 2.8 ms (0.7 to 606) | 5.5 ms (1.0 to 542) |
 
 So a healthy server waits milliseconds, in the worst restart of these under a
 second, and a slow start is what takes time: it reaches nine tenths after about
@@ -817,11 +822,10 @@ What to know:
   something still ran on it.
 - The cost is a few additions in memory per request, no allocation. Measured
   with a loop that counts five million requests and does nothing else: 26 ns
-  per request on a Windows desktop and 14 to 36 ns in CI with one thread. The
+  per request on a Windows desktop and 14 to 39 ns in CI with one thread. The
   worst case is two threads doing this at once on one endpoint: 78 to 114 ns,
-  and 100 to 225 ns in CI. That is over the limit of 100 ns per request that
-  was set for it. Requests that also use the network rarely count at the same
-  moment.
+  and 100 to 225 ns in CI. Requests that also use the network rarely count at
+  the same moment.
 
 ## What to watch
 
@@ -834,7 +838,7 @@ across reloads.
 | `succeeded` | exchanges that relayed a whole response | |
 | `failed` | exchanges that failed: an error answer, or a response cut short | a rise means upstream trouble; the observer says which class |
 | `retries` | retries granted | close to the budget means a pool is failing |
-| `refused` | requests refused before forwarding (404, 421, 400, 405, 508) | a rise can be a misrouted client, a stale route, or probing |
+| `refused` | requests the proxy refused before forwarding (404, 421, 400, 405, 508); `requests.refused` also has those serve-net turned away | a rise can be a misrouted client, a stale route, or probing |
 | `desyncs` | upstreams that left bytes after a complete response | any at all: see [Troubleshooting](#troubleshooting) |
 | `requests` | how the requests ended (0.10) | see [What became of every request](#what-became-of-every-request) |
 
@@ -954,8 +958,9 @@ answering.
 | 508 | `Loop` | `Via` already names this proxy's pseudonym. Either a real loop, or two proxies in a chain with the same pseudonym (the default `proxy-net`): give each its own with `via` |
 
 Every 502 and 504 counts against the endpoint's health except the response
-limits and the answer to a response with more than 64 fields; 503s and
-refusals do not.
+limits, the answer to a response with more than 64 fields, and the cases under
+"What counts" in [Health checks and ejection](#health-checks-and-ejection);
+503s and refusals do not.
 
 **Desync reports.** An upstream that leaves bytes after a complete response
 is desynchronised, or not speaking HTTP/1.1 as it framed (idea I-2). The

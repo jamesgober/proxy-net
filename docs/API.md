@@ -1076,6 +1076,7 @@ An origin behind a trusted-proxy ingress (serve-net's `Ingress::Proxy`, for one)
 | `max_ejection` | 300 s | the cap |
 | `max_ejected` | 50% | most of a pool ejected at once |
 | `panic_below` | 50% | below this share of healthy endpoints, balance over all of them; 0 turns it off |
+| `max_unproven` (0.10) | 50% | most of a pool unproven before the rule for unproven servers steps aside; 0 turns the rule off |
 
 ### `Retry`
 

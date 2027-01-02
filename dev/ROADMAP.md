@@ -100,6 +100,13 @@ Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection
 - [x] A server that was added or came back gets only requests that can be sent again, one at a time until its first good answer (D-102).
 - [x] An account of how every request and every attempt at a server ended, and the exchange walked over every order of events (D-103). The server's own count beside it waits for serve-net.
 - [x] The time a healthy server takes to reach its full share, measured in CI with and without a slow start, in `docs/OPERATIONS.md`.
+- [x] Read by somebody outside before the release; what was found is fixed with a test that fails without the fix (D-105).
+
+Found in that reading and left for 0.10.1, each with its reason:
+- [ ] An upload past `request_buffer` gets a 502 when the connect is refused, though nothing was sent and the held part could go to another server. Old, and a test holds it to that on purpose; it needs a second look at what may be repeated.
+- [ ] One failure counts twice when the retry budget refuses the retry. Old; it changes how soon servers are ejected, so it goes with the next two.
+- [ ] What a 5xx says about a server, for one that is unproven and for the statuses in `Retry::on_status`: one rule for both, decided together with the item before.
+- [ ] An answer that arrives before an upload is complete is lost when the server closes: net-io cannot read after a failed send. It needs a look for waiting bytes that `UpstreamIo` does not have yet.
 
 ## v0.11.0 - Beta
 Moved from 0.9 (D-092): the API freezes after its last planned addition, and the soak and the review run on the frozen code. The freeze also waits for the event loop (G-11), which may change what a `Connector` has to offer.
