@@ -104,12 +104,17 @@ pub use pool::{
 };
 pub use rewrite::{FORWARDING_SET, HeaderRule, HostHeader, PathCheck, PathPolicy};
 pub use route::Route;
-pub use upstream::{Cidr, ProxyProtocol, UpstreamRoots, UpstreamTls};
+pub use upstream::{Cidr, ProxyProtocol, UnixPeer, UpstreamRoots, UpstreamTls};
 
 #[cfg(feature = "client")]
-pub use observe::{Finished, NoObserver, Observer, ProxyStats};
+pub use crate::core::account::Attempts;
 #[cfg(feature = "client")]
-pub use proxy::{EndpointHealth, HealthSnapshot, PoolHealth, Proxy, ProxyError, ProxyHandle};
+pub use observe::{Finished, NoObserver, Observer, ProxyStats, Requests};
+#[cfg(feature = "client")]
+pub use proxy::{
+    DrainUnknown, Drained, EndpointHealth, HealthSnapshot, Listening, PoolHealth, PoolReadiness,
+    Proxy, ProxyError, ProxyHandle, Readiness,
+};
 #[cfg(feature = "serve")]
 pub use serve::{Inbound, ProxyService, Running, proxy};
 /// The serve-net proxy-net is built on, for its types ([`Inbound::ingress`],

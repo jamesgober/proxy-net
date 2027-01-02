@@ -239,6 +239,10 @@ pub enum EndpointErrorKind {
     /// A byte that cannot be in an endpoint address (whitespace, `%`,
     /// non-ASCII, and others).
     BadByte,
+    /// The path after `unix:` is not absolute, names a folder, has a control
+    /// byte, or is longer than a socket's path can be (107 bytes on Linux,
+    /// 103 elsewhere).
+    SocketPath,
 }
 
 impl fmt::Display for EndpointErrorKind {
@@ -254,6 +258,9 @@ impl fmt::Display for EndpointErrorKind {
             EndpointErrorKind::Path => "an endpoint has no path, query, or fragment",
             EndpointErrorKind::TooLong => "the endpoint is longer than any valid host:port",
             EndpointErrorKind::BadByte => "the endpoint holds a byte that cannot be in host:port",
+            EndpointErrorKind::SocketPath => {
+                "a socket endpoint is \"unix:\" and the absolute path of a socket, at most 103 bytes (107 on Linux)"
+            }
         })
     }
 }

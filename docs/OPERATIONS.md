@@ -17,7 +17,7 @@
 > How to run proxy-net in production: building the proxy, the listener,
 > workers and limits, live changes, draining and restarts, health, discovery,
 > upstream protocols, forwarding headers, what to watch, and what each error
-> status means. Version `0.9.3`; what changed in 0.8 or 0.9 is marked (0.8) or (0.9). Every default and cost here comes from
+> status means. Version `0.10.0`; what changed in 0.8 or later is marked (0.8), (0.9), or (0.10). Every default and cost here comes from
 > [`API.md`](./API.md), [`PERFORMANCE.md`](./PERFORMANCE.md),
 > [`SECURITY.md`](./SECURITY.md), [`ARCHITECTURE.md`](./ARCHITECTURE.md), the
 > decision log in [`../dev/PLAN.md`](../dev/PLAN.md), or the source.
@@ -35,11 +35,13 @@
 - [Live changes](#live-changes)
 - [Draining and restarts](#draining-and-restarts)
 - [Discovery and the allowlist](#discovery-and-the-allowlist)
+- [Servers behind a Unix socket](#servers-behind-a-unix-socket)
 - [TLS to upstreams](#tls-to-upstreams)
 - [The PROXY protocol to upstreams](#the-proxy-protocol-to-upstreams)
 - [The WebSocket bridge](#the-websocket-bridge)
 - [Request ids](#request-ids)
 - [Forwarding headers](#forwarding-headers)
+- [What became of every request](#what-became-of-every-request)
 - [What to watch](#what-to-watch)
 - [The adaptive concurrency limit](#the-adaptive-concurrency-limit)
 - [Memory per exchange](#memory-per-exchange)
@@ -131,6 +133,13 @@ limit to `Limits::max_request_body`, and mount the proxy's service.
 
 A zero setting, or a read buffer outside its range, is refused with
 `ProxyError::Inbound`, which names the setting.
+
+**An upload has 30 s.** serve-net gives a request 30 s from its first byte to
+the end of its body (`request_timeout`), and `Inbound` has no setting for it
+yet. An upload that takes longer gets a 408 or is cut off, whatever the pool's
+timeouts say: 100 MB at 20 Mbit/s takes 40 s. For such uploads, run a serve-net
+server of your own with `Limits::request_timeout` (up to 1 h) and mount
+`Proxy::service` on it. Responses have no such limit.
 
 ### Why 192 of 256
 
@@ -260,10 +269,14 @@ extra connect for some `POST`s (I-3).
 |---|---|
 | `connect` (TLS included) | 5 s |
 | `response_head` (request sent to response head) | 60 s |
-| `read_idle` (between reads) | 60 s |
+| `read_idle` (between reads; a client that reads slowly does not use it up) | 60 s |
 | `write_idle` (a write making no progress) | 60 s |
 | `total` | none; at least `connect` when set |
 | `tunnel_idle` (bridged WebSocket) | 300 s |
+
+`total` covers every attempt and the whole response. It also ends event streams
+and long downloads, so give those a pool without it. WebSockets ignore it.
+Without it a response lasts as long as bytes come.
 
 `Retry` (set with `Pool::retry`):
 
@@ -327,6 +340,7 @@ the address the origin trusts (D-086).
 | `max_ejection` | 300 s | the cap |
 | `max_ejected` | 50% | most of a pool ejected at once |
 | `panic_below` | 50% | below this share of healthy endpoints, balance over all of them; 0 turns it off |
+| `max_unproven` (0.10) | 50% | most of a pool unproven before the rule for unproven servers steps aside; 0 turns the rule off |
 
 What an operator sees:
 
@@ -336,7 +350,10 @@ What an operator sees:
 - **What counts.** Connect, TLS, reset, protocol, desync, and timeout
   failures, and statuses listed in `Retry::on_status`, count against an
   endpoint. 503s the proxy writes itself (`NoEndpoint`, `Breaker`), limit
-  refusals, and client errors do not.
+  refusals, and client errors do not. Since 0.10 neither do a server that
+  answers a WebSocket upgrade with something other than 101, `total` running
+  out once the server has answered or for an upload past `request_buffer`, and a
+  server that breaks off an upload, since it may have refused it.
 - **Fast errors.** A 500 is an answer, so it does not count against an
   endpoint unless `Retry::on_status` lists it. But an endpoint that fails at
   once always looks idle, and least connections and power of two choices would
@@ -346,6 +363,28 @@ What an operator sees:
   purpose. It is not taken out: for
   that, list the status in `on_status` or add an active check. Watch
   `EndpointHealth::failing`.
+- **Unproven servers** (0.10). A server that was added by a live change, came
+  back (from ejection, a failed check, or a drain), or failed is unproven until
+  it has given five answers below 500. While the pool has proven servers:
+  - uploads that cannot be sent again, other requests that are not idempotent,
+    WebSocket upgrades, and retries go to proven servers;
+  - it gets one request at a time until its first good answer, so a server
+    that hangs holds up one client, not hundreds;
+  - when it answers 500 to 599 to a request that can be sent again, the
+    request goes once to a proven server, within `Retry::attempts` and the
+    retry budget. Without budget the client gets the server's own answer.
+
+  The rule steps aside when no proven server is left, when a larger share of
+  the pool than `Outlier::max_unproven` (default 50%) is unproven, and for a
+  server that got no request it could be tried with for 10 seconds. So a pool
+  of one server never notices it. `max_unproven(0)` turns it off. Servers in
+  the configuration at the start count as proven.
+
+  What it cannot see: a server that answers five reads well and fails uploads.
+  With consistent hashing, a key's uploads go to the next server while its own
+  is unproven. A request that takes long to answer holds the one place for as
+  long, at most `Timeouts::response_head`; until then the others carry the
+  load. `EndpointHealth::unproven` shows the state.
 - **Active checks.** `rise` successes in a row make an endpoint healthy, `fall`
   failures unhealthy. In a pool with an active check, an endpoint whose health
   is not known yet takes no traffic, except under the panic threshold.
@@ -379,7 +418,8 @@ comes back from ejection or an unhealthy state, or that a live change adds to
 a running pool, takes a growing share of its turns over `ramp`, from a tenth
 to all of them (D-051). Round robin, least connections, and power of two
 choices honour it; consistent hashing does not, since it would move keys. It
-costs one atomic load per pick of a ramping endpoint. `EndpointHealth::ramp`
+costs one atomic load per pick of a ramping endpoint. In a pool with active
+checks the ramp begins when the endpoint has passed them (0.10). `EndpointHealth::ramp`
 reports the share in percent (100 when not ramping).
 
 ---
@@ -422,11 +462,11 @@ at the same moment both hold (0.9.2, D-097). A discovery answer that arrives
 after a reload counts only if the pool still uses that source, and under the
 allowlist it has then.
 
-There is no call that ends a drain. To take an endpoint out for a while and
-bring it back, drain it, remove it with `set_endpoints` once its exchanges
-have finished, and add it again later: a change that removes an endpoint ends
-its drain (0.8, D-082), so it comes back as a new endpoint, with a slow-start
-ramp when the pool has one.
+`restore_endpoint(pool, addr)` ends a drain (0.10); see
+[Restarting the servers behind the proxy](#restarting-the-servers-behind-the-proxy).
+A change that removes an endpoint also ends its drain (0.8, D-082): added back
+later, it comes as a new endpoint, with a slow-start ramp when the pool has
+one.
 
 ---
 
@@ -468,6 +508,64 @@ from there apply to a proxy:
 - The new process starts with no health history: every endpoint's health is
   unknown again (see [At start](#health-checks-and-ejection)), drains made
   with `drain_endpoint` are gone, and pooled connections are new.
+
+### Restarting the servers behind the proxy
+
+One server at a time (0.10):
+
+1. `drain_endpoint(pool, addr)`: no new requests go there.
+2. `wait_drained(pool, addr, within)`. On `Empty` nothing of this proxy runs
+   there any more, and nothing will start until step 4; its `attempts` say how
+   everything sent there ended (see
+   [What became of every request](#what-became-of-every-request)). On `Left` the time was
+   up: wait again, or stop the server and lose that many requests and
+   WebSockets.
+3. Replace the server and start it.
+4. `restore_endpoint(pool, addr)`. In a pool with active checks the server
+   takes traffic once it has passed them; without them it takes traffic at
+   once, so wait until it answers before you restore it.
+
+A healthy server is back to its full share of requests that can be sent again
+after one good answer, and of all others after five. With `slow_start` the
+ramp comes on top: whichever takes longer decides. Until the first answer it
+gets one request at a time, so that takes one turn of the balancer and the
+time of one request. See [Health checks and ejection](#health-checks-and-ejection).
+
+How long that takes, from `restore_endpoint` until the server gets nine tenths
+of its fair share. Measured in CI on 2027-01-01 with four servers, eight
+clients, and three uploads in ten requests, all on one machine; the median of
+15 restarts (3 with the slow start), and the shortest and longest:
+
+| | Linux, reads | Linux, uploads | Windows, reads | Windows, uploads |
+|---|---|---|---|---|
+| no slow start | 0.7 ms (0.2 to 1.4) | 5.7 ms (3.9 to 333) | 20 ms (12 to 359) | 40 ms (17 to 736) |
+| `slow_start` of 4 s | 2.5 s (2.2 to 2.6) | 2.6 s (2.6 to 2.8) | 2.4 s (2.4 to 2.5) | 2.5 s (2.3 to 2.7) |
+| no slow start, `max_unproven(0)` | 0.5 ms (0.2 to 1.6) | 1.6 ms (0.2 to 305) | 2.8 ms (0.7 to 606) | 5.5 ms (1.0 to 542) |
+
+So a healthy server waits milliseconds, in the worst restart of these under a
+second, and a slow start is what takes time: it reaches nine tenths after about
+six tenths of its length. The last row has the rule for unproven servers off.
+It takes requests, not a fixed time: in a pool with little traffic it takes as
+long as five answers do. The test machines are shared, and the longest times
+are in the runs without the rule too.
+
+What to know:
+
+- WebSockets do not end by themselves. An application that wants a quick
+  restart closes them when it is told to stop.
+- Each proxy counts only its own requests. With two proxies in front, drain
+  and wait on both.
+- An endpoint listed in two pools is drained and counted in each of them.
+- The health checker goes on checking a draining server. Its connections are
+  not in the count.
+- A request that is on an older configuration, where every endpoint drains by
+  now, gets a 503. That takes a change that adds an endpoint and a drain of
+  all the old ones within one request's time; a few seconds between the two
+  avoid it.
+
+`ready()` tells a supervisor or a load balancer in front whether this proxy is
+fit to serve: it listens, and every pool has a healthy endpoint. It is false
+before `serve` and while `Running::drain` runs.
 
 ---
 
@@ -519,6 +617,51 @@ let pool = proxy_net::Pool::new(Vec::<&str>::new())
 ```
 
 The cost is per refresh only.
+
+---
+
+## Servers behind a Unix socket
+
+Since 0.10, on Linux, macOS, and the BSDs. An application on the same host can
+listen on a socket in the file system instead of a port, so that no other user
+of the host can reach it past the proxy:
+
+```rust
+use proxy_net::{Pool, UnixPeer};
+// The account the application runs as: `id -u app`.
+let pool = Pool::new(["unix:/run/app/http.sock"]).unix_peer(UnixPeer::user(990));
+# let _ = pool;
+```
+
+`unix_peer` is required: the proxy refuses to build a pool with a socket that
+does not say who listens there. `UnixPeer::user(uid)` names the user,
+`.group(gid)` adds the group, and `UnixPeer::any()` asks for nobody in
+particular.
+
+- The system says which user listens. That is checked for every new
+  connection, WebSockets and health checks included, before the first byte. If
+  it is another user, the connection is closed, nothing was sent, and the
+  attempt ends with `UpstreamPeer`: the client gets a 502 or the request goes
+  to another endpoint, and it counts against the endpoint's health.
+- When a live change names another user, connections made before it are not
+  used again. A request that is under way ends on the one it has.
+- A socket that an init system opens and hands to the application (socket
+  activation) belongs to the init system's user, usually root:
+  `UnixPeer::user(0)`.
+- The path is absolute and at most 103 bytes, 107 on Linux. The proxy needs
+  write permission on the socket and search permission on its folders.
+- Use `UnixPeer::any()` only for a folder that no untrusted user can write to:
+  whoever can, may put a socket of their own in its place.
+- There is no TLS over a socket; the two together are refused.
+- Discovery never adds a socket, whatever its source answers.
+- `HostHeader::Endpoint` and the health check send `Host: localhost`, unless
+  the endpoint has a `server_name` or the check a host of its own.
+- On Linux a connect waits for a listener whose queue is full, up to the
+  `connect` timeout. macOS and FreeBSD refuse it at once.
+- Windows has such sockets but does not say who listens, so the pool is refused
+  there.
+- Cost: one question to the system per new connection, none per request on a
+  kept one.
 
 ---
 
@@ -579,6 +722,9 @@ any other route is refused.
 - Toward a pool with TLS (`wss`) the certificate is verified before the
   upgrade is sent. The bridge's two threads share the TLS state under one
   lock: one lock per message and one copy of each record's plaintext (D-058).
+- A server that answers every upgrade with an error is not taken out for it
+  (0.10): an error is an answer, as for any request. Give servers of WebSockets
+  an active check whose path fails when the application behind it does.
 - Subprotocol names the upstream chooses are kept for the life of the process,
   at most 64 distinct names; past that an upgrade answers 502 (D-049).
 - permessage-deflate is not negotiated with either side (D-064).
@@ -648,6 +794,53 @@ removed). Writing the head again costs about 240 ns for 6 fields.
 
 ---
 
+## What became of every request
+
+Since 0.10 every request and every attempt at a server that is over is in
+exactly one counter.
+
+`ProxyHandle::stats().requests`, for all requests the proxy was shown:
+
+| Counter | The request |
+|---|---|
+| `answered` | got the whole answer, whatever its status; or its WebSocket opened |
+| `refused` | was turned away by the proxy or the inbound server; no server was asked |
+| `failed` | got an error from the proxy, or an answer cut short with its connection closed; also an upload that is malformed or stops early |
+| `left` | its client left before the answer was complete |
+
+`EndpointHealth::attempts`, per server, and in `Drained::Empty` when a server
+has emptied:
+
+| Counter | The attempt |
+|---|---|
+| `answered` | was answered in full, or with a status for which the request went elsewhere |
+| `cut` | was answered in part: the server broke off, or a limit of the proxy was reached |
+| `repeated` | was sent, not answered, and sent again |
+| `lost` | was sent, not answered, and not sent again |
+| `unsent` | sent nothing: no connection, or the request could not be written |
+| `abandoned` | was given up: the client left, or the inbound server ended the request |
+
+What to know:
+
+- After a restart, look at `lost` and `cut` of the server that emptied. Both 0
+  means that no request was harmed by it as far as the proxy can tell.
+- This is the proxy's half. Whether the server worked on a `lost` request only
+  the server knows: it may have stored an order and failed to say so.
+- `started` minus all the others is what runs now (`running()`).
+- `unaccounted` is for an ending the proxy cannot name. It is always 0; any
+  other value is a fault in the proxy, and worth a report.
+- A worker that waits for a server does not see that its client left. Such a
+  request ends with the server's answer or the time limit.
+- The counters start at 0 with the process and run across live changes. An
+  endpoint that was removed and added back starts again at 0, unless
+  something still ran on it.
+- The cost is a few additions in memory per request, no allocation. Measured
+  with a loop that counts five million requests and does nothing else: 26 ns
+  per request on a Windows desktop and 14 to 39 ns in CI with one thread. The
+  worst case is two threads doing this at once on one endpoint: 78 to 114 ns,
+  and 100 to 225 ns in CI. Requests that also use the network rarely count at
+  the same moment.
+
 ## What to watch
 
 **Counters.** `ProxyHandle::stats()` returns `ProxyStats`; the counters run
@@ -659,8 +852,9 @@ across reloads.
 | `succeeded` | exchanges that relayed a whole response | |
 | `failed` | exchanges that failed: an error answer, or a response cut short | a rise means upstream trouble; the observer says which class |
 | `retries` | retries granted | close to the budget means a pool is failing |
-| `refused` | requests refused before forwarding (404, 421, 400, 405, 508) | a rise can be a misrouted client, a stale route, or probing |
+| `refused` | requests the proxy refused before forwarding (404, 421, 400, 405, 508); `requests.refused` also has those serve-net turned away | a rise can be a misrouted client, a stale route, or probing |
 | `desyncs` | upstreams that left bytes after a complete response | any at all: see [Troubleshooting](#troubleshooting) |
+| `requests` | how the requests ended (0.10) | see [What became of every request](#what-became-of-every-request) |
 
 **Health.** `ProxyHandle::health()` returns a `HealthSnapshot`: per pool, per
 endpoint, its `state` (`Unknown`, `Healthy`, `Unhealthy`, `Ejected`,
@@ -765,6 +959,7 @@ answering.
 | 413 | `Limit(RequestBody)` | the body is over `max_request_body` |
 | 501 | `Refused(Protocol)` | the request came over HTTP/2, which is not supported (0.9); only on a serve-net server of your own that offers it |
 | 502 | `Connect`, `Tls` | the upstream could not be reached, or its certificate did not verify |
+| 502 | `UpstreamPeer` | another user than `Pool::unix_peer` names listens on the Unix socket; nothing was sent to it (0.10). Look at who owns the process before you change the setting |
 | 502 | `UpstreamReset`, `UpstreamProtocol` | the upstream closed early or answered with something that did not parse strictly, ambiguous framing included |
 | 502 | `UpstreamStatus` | the upstream answered a status in `Retry::on_status` and the retries ran out |
 | 502 | `Limit(ResponseBody / ResponseHead)` | the response is over `max_response_body` or `max_response_head` |
@@ -777,8 +972,9 @@ answering.
 | 508 | `Loop` | `Via` already names this proxy's pseudonym. Either a real loop, or two proxies in a chain with the same pseudonym (the default `proxy-net`): give each its own with `via` |
 
 Every 502 and 504 counts against the endpoint's health except the response
-limits and the answer to a response with more than 64 fields; 503s and
-refusals do not.
+limits, the answer to a response with more than 64 fields, and the cases under
+"What counts" in [Health checks and ejection](#health-checks-and-ejection);
+503s and refusals do not.
 
 **Desync reports.** An upstream that leaves bytes after a complete response
 is desynchronised, or not speaking HTTP/1.1 as it framed (idea I-2). The

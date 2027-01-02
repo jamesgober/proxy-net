@@ -7,9 +7,11 @@
 //! and [`Exchange`], the forwarding state machine. The upstream client and
 //! the serve-net service that drive it arrive in `0.4.0`.
 
+#[cfg(feature = "client")]
+pub(crate) mod account;
 pub(crate) mod adaptive;
 mod atomic;
-mod balance;
+pub(crate) mod balance;
 mod budget;
 mod class;
 mod exchange;
@@ -22,7 +24,7 @@ pub(crate) mod route;
 mod tick;
 mod write;
 
-pub use balance::Balancer;
+pub use balance::{Balancer, Choice, Trial};
 pub use budget::{RetryBudget, is_idempotent};
 pub use class::{ErrorClass, LimitKind, Outcome, RefusalKind, TimeoutKind};
 pub use exchange::{Action, Event, Exchange};

@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, dev]
 
+# A new push to a pull request ends the run of the one before. Every run on a
+# branch is a group of its own, so none of them is ended or left out.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -17,6 +23,8 @@ jobs:
   test:
     name: Test (${{ matrix.os }} / ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
+    # Takes 10 to 20 minutes; a test that hangs must not hold the machine.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +49,10 @@ jobs:
         run: cargo test --no-fail-fast
       - name: Test (all features)
         run: cargo test --no-fail-fast --all-features
+      # Says whether a refused connection still reached the listener.
+      - name: The check of who listens (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --all-features --lib listener_is_checked -- --nocapture
       - name: Test (no default features)
         run: cargo test --no-fail-fast --no-default-features
       - name: Build examples
@@ -89,6 +101,19 @@ jobs:
         run: cargo test --release --all-features --test deployment -- --nocapture
         env:
           PROXY_NET_E2E_SECONDS: "60"
+      # Prints how soon a restarted server has its full share of the requests
+      # (the numbers in docs/OPERATIONS.md).
+      - name: Time to the full share
+        run: cargo test --release --all-features --test full_share -- --nocapture
+      # Ten million requests that end in every way, through the server: each
+      # must have its ending in the account (D-103).
+      - name: The account of ten million requests
+        run: cargo test --release --all-features --test account -- --ignored --nocapture
+      # What the account costs a request: under 100 ns alone; with two threads
+      # it is printed. A step of its own: on Windows only the last command of a
+      # step decides whether it passes.
+      - name: The cost of the account
+        run: cargo test --release --all-features --lib cost_of_the_account -- --ignored --nocapture
 
   loom:
     name: loom (model-checked concurrency)

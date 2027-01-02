@@ -11,16 +11,70 @@
 
 ## [Unreleased]
 
+---
+
+## [0.10.0] - 2027-01-02
+
 ### Added
 
+- `ProxyHandle::wait_drained` and `drained`: whether anything of this proxy
+  still runs on a draining endpoint, how many requests and WebSockets do, or
+  why it cannot be told.
+- `ProxyHandle::restore_endpoint`: ends a drain.
+- `ProxyHandle::ready`: whether the proxy listens and each pool has an
+  endpoint that can take a request.
+- `EndpointHealth::websockets`; `Balancer::try_start`, `drain`, `restore`,
+  `drained`, and `websockets`; `HealthTable::restore`.
+- `EndpointHealth::unproven`; `Balancer::choose`, `choose_proven`, `distrust`,
+  and `is_unproven`, with `core::Choice` and `core::Trial`;
+  `Exchange::is_repeatable`, `Event::UnprovenError`, and `Action::SecondTry`.
+- Endpoints behind a Unix socket, `unix:/run/app/http.sock`
+  (`EndpointAddr::Unix`), on Unix systems. `Pool::unix_peer(UnixPeer::user(uid))`
+  says who has to be listening there and is required; it is checked for each
+  new connection before the first byte, WebSockets and health checks included.
+  Anyone else ends the attempt with `ErrorClass::UpstreamPeer`. Needs net-io
+  0.8.18.
+- `EndpointHealth::attempts` and `ProxyStats::requests`: how every attempt at
+  an endpoint and every request ended, each in exactly one of a few counters.
+  `Drained::Empty` carries the attempts of the endpoint that emptied. An
+  ending the proxy cannot name counts as `unaccounted`, which is always 0
+  unless the proxy has a fault. This is the proxy's half: whether a server
+  worked on a request it did not answer, only the server knows.
+- `Outlier::max_unproven`: how much of a pool may be unproven before the rule
+  for unproven servers steps aside (default 50%; 0 turns the rule off).
 - `core::FieldSource`: the fields `request_fields` and `response_fields` read.
   Implement it to have them read your own store in place.
 
 ### Changed
 
-- `request_fields` and `response_fields` take any `FieldSource` instead of a
-  slice of pairs. Slices, arrays, and `Vec`s of pairs still work; an array
-  written in the call itself may need its type named
+- Open WebSockets count as active on their endpoint, so least connections and
+  power of two choices see them, and `EndpointHealth::active` includes them.
+- A drain also holds for requests that still run on an older configuration,
+  and for one that had picked the endpoint but not reached it.
+- A server that was added live, came back, or failed is unproven until it has
+  given five answers below 500. While the pool has proven servers, it gets
+  only requests that can be sent again, and one at a time until its first good
+  answer. When it answers such a request with 500 to 599, the request goes
+  once to a proven server, within the retry budget.
+- A WebSocket handshake is checked in full before a server is chosen, and the
+  request to the server is written before it is connected to.
+- A server that answers an upgrade with something other than 101 has answered:
+  this is neutral for its health, like a response over `max_response_body` or
+  `max_response_head`, and like `Timeouts::total` running out once the server
+  has answered or for an upload past `request_buffer`.
+- A server that takes nothing of an upload for `write_idle` counts as failed.
+  One that breaks off an upload does not, since it may have refused it.
+- The time a server has to take a piece of an upload starts with that piece,
+  and the time for its answer with the last one.
+- With active checks, a slow start begins when the server has passed them, not
+  before.
+- While an endpoint drains, its connections close as their requests end
+  instead of going back to the pool.
+- An endpoint that is removed and added back while something still runs on it
+  continues its count. Everything else about it starts fresh, as before.
+- **Breaking:** `request_fields` and `response_fields` take any `FieldSource`
+  instead of a slice of pairs. Slices, arrays, and `Vec`s of pairs still work;
+  an array written in the call itself may need its type named
   (`[(&str, &[u8]); 2]`).
 - Rewriting a request or response head allocates nothing once its buffers have
   grown, except for a trusted `Forwarded` or `X-Forwarded-For` chain and more
@@ -30,6 +84,29 @@
 - A trusted `Forwarded` chain is read by parse-net 0.9.3's rules: one with
   `proto=ws` or `proto=wss` is now kept, and one with the same parameter twice
   in an element is replaced, as any chain that does not parse.
+
+### Fixed
+
+- A response that took longer than `Timeouts::read_idle` (60 s by default) to
+  pass on was cut off, even while bytes flowed, and its server was counted as
+  failed. Since 0.4.0. Now each piece starts the time again, and the time a
+  client takes to read or send is not the server's.
+- `Timeouts::total` did not end a response while bytes flowed, nor a wait
+  whose own time was longer.
+- A server could stay out of use after a drain ended or an ejection, when
+  another server of the pool changed its state at the same moment, until the
+  next change.
+- A live change that is refused no longer ends a `wait_drained` for a server
+  that an earlier change removed.
+
+### Known gaps
+
+- `Proxy::serve` and `serve_with` give a request 30 s from its first byte to
+  the end of its body, serve-net's default, with no setting for it yet. A
+  longer upload gets a 408 or is cut off. A serve-net server of your own with
+  `Proxy::service` can allow up to an hour.
+- `Timeouts::total` also ends event streams and long downloads; give those a
+  pool without it.
 
 ---
 

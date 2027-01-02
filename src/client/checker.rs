@@ -13,6 +13,7 @@ use http_net::{ClientConn, ClientEvent, Request};
 use super::discovery::{DiscoverySlot, allowed};
 use super::runtime::{Runtime, Shared};
 use crate::core::{EndpointId, ErrorClass, TimeoutKind, Transition};
+use crate::endpoint::EndpointAddr;
 use crate::pool::CheckKind;
 
 /// Stops the checker thread.
@@ -350,7 +351,10 @@ fn probe(rt: &Runtime, p: usize, id: EndpointId) -> Probe {
                 None => endpoint
                     .server_name_value()
                     .map(str::to_string)
-                    .unwrap_or_else(|| endpoint.addr().to_string()),
+                    .unwrap_or_else(|| match endpoint.addr() {
+                        EndpointAddr::Unix(_) => "localhost".into(),
+                        addr => addr.to_string(),
+                    }),
             };
             let mut request = Request::new("GET", path).header("host", host);
             for (name, value) in check.headers_value() {

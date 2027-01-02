@@ -430,8 +430,10 @@ fn push_host(facts: &ForwardFacts<'_>, route: &CompiledRoute, out: &mut FieldLis
                     (Some(name), _) => v.extend_from_slice(name.as_bytes()),
                     (None, EndpointAddr::Ip(a)) => push_host_ip(a.ip(), v),
                     (None, EndpointAddr::Name { host, .. }) => v.extend_from_slice(host.as_bytes()),
+                    (None, EndpointAddr::Unix(_)) => v.extend_from_slice(b"localhost"),
                 }
-                if port != default {
+                // A Unix socket has no port.
+                if port != default && port != 0 {
                     v.push(b':');
                     push_decimal(port, v);
                 }
@@ -986,6 +988,18 @@ mod tests {
         assert_eq!(host(0, 0, true), b"10.0.0.1:80");
         assert_eq!(host(1, 0, false), b"fixed.example:81");
         assert_eq!(host(2, 0, false), b"client.example");
+        // A Unix socket has no name of its own, and no port.
+        let route = c.routes().get(0).expect("route");
+        for (name, expected) in [(None, "localhost"), (Some("app.test"), "app.test")] {
+            let mut e = crate::Endpoint::parse("unix:/run/app.sock").expect("socket");
+            if let Some(n) = name {
+                e = e.server_name(n).expect("name");
+            }
+            let facts = ForwardFacts::new(b"GET", b"/", b"client.example", &e);
+            let (mut out, mut target) = (FieldList::new(), Vec::new());
+            request_fields(&[], &facts, route, &c, &mut out, &mut target).expect("forward");
+            assert_eq!(out.get("host"), Some(expected.as_bytes()));
+        }
     }
 
     #[test]

@@ -3,6 +3,9 @@
 
 #![cfg(feature = "serve")]
 
+#[path = "support/account.rs"]
+mod support;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -365,6 +368,8 @@ fn test_max_exchanges_refuses_past_the_limit_and_gives_places_back() {
     }
     assert_eq!(p.handle().stats().active, 0, "the place was given back");
     assert_eq!(status(&get(addr, "/third")), 200);
+    let (r, _) = support::settled(&p.handle(), "one exchange at a time");
+    assert_eq!((r.answered, r.refused), (2, 1), "{r:?}");
 }
 
 #[derive(Default)]

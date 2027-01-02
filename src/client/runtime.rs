@@ -5,7 +5,7 @@ use std::boxed::Box;
 use std::net::SocketAddr;
 use std::string::String;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Instant;
 use std::vec::Vec;
 
@@ -13,17 +13,21 @@ use super::connector::Connector;
 use super::pool::EndpointConns;
 use crate::config::{Config, ProxyBuilder};
 use crate::core::adaptive::GradientLimit;
+use crate::core::balance::LoadCount;
 use crate::core::{
     Balancer, EndpointId, EndpointState, HealthTable, RetryBudget, Tick, Transition,
 };
 use crate::endpoint::EndpointAddr;
 use crate::observe::{Counters, Observer};
+use crate::proxy::{DrainUnknown, Drained, Listening};
 
 /// One pool's running state.
 pub(crate) struct PoolRuntime {
     pub balancer: Balancer,
     pub health: HealthTable,
     pub budget: RetryBudget,
+    /// Held while the eligible endpoints are worked out from the health.
+    refresh: Mutex<()>,
     pub conns: Box<[Arc<EndpointConns>]>,
     pub connector: Arc<dyn Connector>,
     /// Per endpoint, the adaptive concurrency limit when the pool has one.
@@ -54,9 +58,19 @@ pub(crate) struct Runtime {
     pub counters: Arc<Counters>,
     pub routes: Box<[RouteSizes]>,
     pub listener: Option<SocketAddr>,
+    /// The counts of endpoints that changes removed, while something still
+    /// runs on them: one that is added back continues its count.
+    removed: Vec<Removed>,
     /// Counts reloads, so a request matched under one configuration is
     /// matched again under the next.
     pub generation: u32,
+}
+
+/// The count of an endpoint a change removed.
+struct Removed {
+    pool: Box<str>,
+    addr: EndpointAddr,
+    count: Weak<LoadCount>,
 }
 
 /// A pool's TLS connector, when it has TLS settings.
@@ -114,7 +128,10 @@ fn connector_for(
 /// The pool's TCP connector: names checked at each dial when its endpoints
 /// come from discovery with no allowlist (D-079).
 fn tcp_for(pool: &crate::pool::PoolConfig) -> super::connector::TcpConnector {
-    let tcp = super::connector::TcpConnector::new();
+    let mut tcp = super::connector::TcpConnector::new();
+    if let Some(peer) = pool.unix_peer() {
+        tcp = tcp.unix_peer(peer);
+    }
     if pool.guards_names() {
         tcp.guarding_names()
     } else {
@@ -141,6 +158,7 @@ impl Runtime {
         listener: Option<SocketAddr>,
     ) -> Result<Runtime, crate::ConfigError> {
         let mut pools = Vec::with_capacity(config.pools().len());
+        let removed = previous.map_or_else(Vec::new, |r| r.removed_by(&config));
         let origin = previous.map_or_else(Instant::now, |r| r.origin);
         let now = Tick(
             u64::try_from(Instant::now().saturating_duration_since(origin).as_nanos())
@@ -164,7 +182,8 @@ impl Runtime {
                 let q = &r.config.pools()[i];
                 let same = q.tls() == p.tls()
                     && q.proxy_protocol() == p.proxy_protocol()
-                    && q.guards_names() == p.guards_names();
+                    && q.guards_names() == p.guards_names()
+                    && q.unix_peer() == p.unix_peer();
                 transport = r.pools[i].transport.wrapping_add(u32::from(!same));
             }
             let mut limits = p
@@ -197,8 +216,11 @@ impl Runtime {
                 });
                 // An endpoint a live change adds to a running pool ramps up
                 // like one that comes back.
-                if carried.is_none() && old.is_some() && !p.slow_start().is_zero() {
-                    balancer.start_ramp(EndpointId(j as u16), now);
+                if carried.is_none() && old.is_some() {
+                    balancer.distrust(EndpointId(j as u16));
+                    if !p.slow_start().is_zero() {
+                        balancer.start_ramp(EndpointId(j as u16), now);
+                    }
                 }
                 let (kept, limit) = match carried {
                     Some((c, l)) => (Some(c), l),
@@ -226,6 +248,7 @@ impl Runtime {
                 balancer,
                 health,
                 budget,
+                refresh: Mutex::new(()),
                 conns: conns.into_boxed_slice(),
                 connector,
                 #[cfg(all(feature = "tls", feature = "ws"))]
@@ -243,8 +266,70 @@ impl Runtime {
             counters,
             routes,
             listener,
+            removed,
             generation: previous.map_or(1, |r| r.generation.wrapping_add(1).max(1)),
         })
+    }
+
+    /// The counts to remember when `next` takes over: of the endpoints it does
+    /// not have, those that something still holds.
+    fn removed_by(&self, next: &Config) -> Vec<Removed> {
+        let gone = |pool: &str, addr: &EndpointAddr| {
+            !next
+                .pool(pool)
+                .is_some_and(|p| p.endpoints().iter().any(|e| e.addr() == addr))
+        };
+        let mut kept = Vec::new();
+        for (cfg, p) in self.config.pools().iter().zip(self.pools.iter()) {
+            for (i, e) in cfg.endpoints().iter().enumerate() {
+                if let (true, Some(count)) = (
+                    gone(cfg.name(), e.addr()),
+                    p.balancer.count_of(EndpointId(i as u16)),
+                ) {
+                    kept.push(Removed {
+                        pool: cfg.name().into(),
+                        addr: e.addr().clone(),
+                        count,
+                    });
+                }
+            }
+        }
+        for r in &self.removed {
+            if r.count.strong_count() > 0 && gone(&r.pool, &r.addr) {
+                kept.push(Removed {
+                    pool: r.pool.clone(),
+                    addr: r.addr.clone(),
+                    count: Weak::clone(&r.count),
+                });
+            }
+        }
+        kept
+    }
+
+    /// Where endpoint `addr` of `pool` is in this configuration.
+    fn find(&self, pool: &str, addr: &EndpointAddr) -> Option<(usize, EndpointId)> {
+        let p = self.config.pools().iter().position(|p| p.name() == pool)?;
+        let i = self.config.pools()[p]
+            .endpoints()
+            .iter()
+            .position(|e| e.addr() == addr)?;
+        Some((p, EndpointId(i as u16)))
+    }
+
+    /// Continues the counts of endpoints that an earlier change removed and
+    /// this configuration has again. Called once it is certain that this one
+    /// takes over: it ends their drain.
+    fn adopt_removed(&mut self, previous: &Runtime) {
+        for r in &previous.removed {
+            let Some((p, id)) = self.find(&r.pool, &r.addr) else {
+                continue;
+            };
+            let balancer = &mut self.pools[p].balancer;
+            balancer.adopt_count(id, &r.count);
+            if previous.config.pool(&r.pool).is_some() {
+                balancer.distrust(id);
+            }
+        }
     }
 
     /// Gives the connections and limits carried over from the runtime before
@@ -295,10 +380,22 @@ impl Runtime {
             && matches!(
                 t.from,
                 EndpointState::Ejected { .. } | EndpointState::Unhealthy
-            );
-        if back && !cfg.slow_start().is_zero() {
+            )
+            || t.from == EndpointState::Draining;
+        // With active checks, traffic begins once they passed and not when
+        // the drain ended or the endpoint was added.
+        let begins = t.from == EndpointState::Unknown
+            && t.to == EndpointState::Healthy
+            && rt.balancer.is_unproven(t.endpoint);
+        if back {
+            rt.balancer.distrust(t.endpoint);
+        }
+        if (back || begins) && !cfg.slow_start().is_zero() {
             rt.balancer.start_ramp(t.endpoint, self.tick());
         }
+        // One at a time: a refresh that read the health before this change
+        // must not store its result after this one.
+        let _one = rt.refresh.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = rt.balancer.refresh(&rt.health);
     }
 
@@ -352,6 +449,7 @@ pub(crate) struct Shared {
     changes: Mutex<()>,
     drained: Mutex<Vec<(Box<str>, EndpointAddr)>>,
     pub listener: OnceLock<SocketAddr>,
+    listening: Mutex<Listening>,
     pub counters: Arc<Counters>,
     pub observer: Arc<dyn Observer>,
     pub connector: Option<Arc<dyn Connector>>,
@@ -382,6 +480,7 @@ impl Shared {
             changes: Mutex::new(()),
             drained: Mutex::new(Vec::new()),
             listener: OnceLock::new(),
+            listening: Mutex::new(Listening::No),
             observer,
             connector,
             ids: AtomicU64::new(0),
@@ -430,15 +529,17 @@ impl Shared {
     fn swap(&self, builder: ProxyBuilder) -> Result<(Arc<Runtime>, Drains), crate::ConfigError> {
         let config = builder.clone().config()?;
         let old = self.runtime();
-        let next = Arc::new(Runtime::new(
+        let mut next = Runtime::new(
             config,
             self.connector.as_ref(),
             Arc::clone(&self.observer),
             Arc::clone(&self.counters),
             Some(&old),
             self.listener.get().copied(),
-        )?);
+        )?;
+        next.adopt_removed(&old);
         next.apply_caps();
+        let next = Arc::new(next);
         // A drain lasts while the endpoint is configured: one the new
         // configuration no longer has is forgotten, so adding it back later
         // starts it fresh (D-082).
@@ -493,6 +594,73 @@ impl Shared {
         true
     }
 
+    /// Ends a drain. `false` when there is no such endpoint or it was not
+    /// draining.
+    pub(crate) fn restore(&self, pool: &str, addr: &EndpointAddr) -> bool {
+        let held = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let rt = self.runtime();
+        let Some((p, id)) = rt.find(pool, addr) else {
+            return false;
+        };
+        let Some(t) = rt.pools[p].health.restore(id) else {
+            return false;
+        };
+        self.drained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(name, a)| !(**name == *pool && a == addr));
+        if let Some(c) = rt.pools[p].conns.get(id.index()) {
+            c.restore();
+        }
+        rt.pools[p].balancer.restore(id);
+        rt.apply(p, t);
+        drop(held);
+        rt.report(p, t);
+        true
+    }
+
+    /// What is left on an endpoint. `last` remembers where it was found, so
+    /// that one removed while a caller waits is still followed to its end.
+    pub(crate) fn drained(
+        &self,
+        pool: &str,
+        addr: &EndpointAddr,
+        last: &mut Option<(Arc<Runtime>, usize, EndpointId)>,
+    ) -> Drained {
+        let rt = self.runtime();
+        if let Some((p, id)) = rt.find(pool, addr) {
+            *last = Some((rt, p, id));
+        }
+        let Some((rt, p, id)) = last else {
+            return Drained::Unknown(DrainUnknown::NoSuchEndpoint);
+        };
+        match rt.pools[*p].balancer.drained(*id) {
+            Some((0, 0)) => Drained::Empty {
+                attempts: rt.pools[*p].balancer.attempts(*id),
+            },
+            Some((requests, websockets)) => Drained::Left {
+                requests,
+                websockets,
+            },
+            None => Drained::Unknown(DrainUnknown::NotDraining),
+        }
+    }
+
+    pub(crate) fn listening(&self) -> Listening {
+        *self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg_attr(not(feature = "serve"), allow(dead_code))]
+    pub(crate) fn set_listening(&self, to: Listening) {
+        *self
+            .listening
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = to;
+    }
+
     /// Re-applies the listener address to the current runtime (after
     /// `Proxy::serve` binds).
     #[cfg_attr(not(feature = "serve"), allow(dead_code))]
@@ -512,18 +680,62 @@ fn mark_drained(
     pool: &str,
     addr: &EndpointAddr,
 ) -> Option<Option<(usize, Transition)>> {
-    let p = rt.config.pools().iter().position(|p| p.name() == pool)?;
-    let i = rt.config.pools()[p]
-        .endpoints()
-        .iter()
-        .position(|e| e.addr() == addr)?;
-    let id = EndpointId(i as u16);
+    let (p, id) = rt.find(pool, addr)?;
+    // The gate closes before the count can be asked for.
+    rt.pools[p].balancer.drain(id);
     let began = rt.pools[p].health.drain(id).map(|t| (p, t));
     if let Some((p, t)) = began {
         rt.apply(p, t);
     }
-    if let Some(c) = rt.pools[p].conns.get(i) {
-        c.close_idle();
+    if let Some(c) = rt.pools[p].conns.get(id.index()) {
+        c.drain();
     }
     Some(began)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::observe::NoObserver;
+    use crate::{HealthCheck, Pool};
+
+    fn runtime(pool: Pool) -> Runtime {
+        let config = ProxyBuilder::new().pool("app", pool).config();
+        Runtime::new(
+            config.expect("config"),
+            None,
+            Arc::new(NoObserver),
+            Arc::default(),
+            None,
+            None,
+        )
+        .expect("runtime")
+    }
+
+    /// With active checks a server that came back takes traffic only once it
+    /// passed them: the slow start begins then.
+    #[test]
+    fn test_slow_start_begins_with_the_traffic() {
+        let slow = Duration::from_millis(20);
+        let pool = Pool::new(["10.0.0.1:80", "10.0.0.2:80"]).slow_start(slow);
+        let rt = runtime(pool.health(HealthCheck::tcp().rise(1)));
+        let id = EndpointId(0);
+        let p = &rt.pools[0];
+        let passes = || {
+            let t = p.health.check_result(id, true, rt.tick());
+            rt.changed(0, t.expect("healthy"));
+        };
+        // Configured from the start: no slow start.
+        passes();
+        assert_eq!(p.balancer.ramp(id), 100);
+        rt.changed(0, p.health.drain(id).expect("drains"));
+        rt.changed(0, p.health.restore(id).expect("back"));
+        // The checks take longer than the slow start.
+        std::thread::sleep(slow);
+        let _ = p.balancer.update_ramps(rt.tick(), slow);
+        passes();
+        assert_eq!(p.balancer.ramp(id), 10);
+    }
 }

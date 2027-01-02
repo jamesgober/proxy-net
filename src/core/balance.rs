@@ -7,11 +7,14 @@
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
+#[cfg(feature = "client")]
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 
 use super::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, update_u32, update_u64};
 use super::hash::{hash_key, mix};
 use super::health::{EndpointId, HealthTable};
+use super::tick::Tick;
 use crate::pool::{Balance, PoolConfig};
 
 /// The longest round-robin schedule; larger weight sums are scaled down.
@@ -28,8 +31,14 @@ const REQUEST_KEY: [u64; 2] = [0, 0];
 /// this one in a live change, so the requests still running on the old
 /// configuration stay counted.
 #[derive(Default)]
-struct Load {
-    active: AtomicU32,
+pub(crate) struct Load {
+    /// Requests and open WebSockets in the low half; above them `CLOSED`
+    /// while the endpoint drains. One word, so a request is counted and the
+    /// drain seen in one step. Shared, so a request on an older configuration
+    /// sees the drain too.
+    word: AtomicU64,
+    /// The WebSockets among them.
+    websockets: AtomicU32,
     /// Time to the response head in nanoseconds (EWMA with a weight of 1/8).
     ewma: AtomicU64,
     /// The share of answers that are server errors, out of `ERROR_ONE` (EWMA
@@ -37,6 +46,171 @@ struct Load {
     errors: AtomicU32,
     /// The share is far above the best endpoint's.
     failing: AtomicBool,
+    /// Good answers still owed (`OWED`), 0 when proven; `BUSY` while one
+    /// request has the single place; above them a count of the marks.
+    proof: AtomicU32,
+    /// When a pick first saw it unproven with the place free (`Tick`
+    /// nanoseconds), 0 for not yet.
+    unproven_since: AtomicU64,
+    /// How the attempts on it ended.
+    #[cfg(feature = "client")]
+    pub(crate) attempts: crate::core::account::AttemptCounts,
+}
+
+/// The name under which the running state keeps a count.
+#[cfg(feature = "client")]
+pub(crate) type LoadCount = Load;
+
+/// Set in `Load::word` while the endpoint drains.
+const CLOSED: u64 = 1 << 32;
+
+/// The good answers an unproven endpoint owes, in the low bits of
+/// `Load::proof`.
+const OWED: u32 = 5;
+const OWED_MASK: u32 = 0xff;
+/// Set in `Load::proof` while a request has the single place.
+const BUSY: u32 = 1 << 8;
+/// One mark in `Load::proof`.
+const MARK: u32 = 1 << 9;
+/// An endpoint that got no repeatable request for this long counts as proven:
+/// a pool of uploads only would never prove it.
+const PROOF_WAIT: core::time::Duration = core::time::Duration::from_secs(10);
+
+impl Load {
+    /// Requests and open WebSockets.
+    fn active(&self) -> u32 {
+        self.word.load(Ordering::Acquire) as u32
+    }
+
+    fn closed(&self) -> bool {
+        self.word.load(Ordering::Acquire) & CLOSED != 0
+    }
+
+    /// Counts one more, or refuses when the endpoint drains.
+    fn enter(&self) -> bool {
+        if self.word.fetch_add(1, Ordering::AcqRel) & CLOSED == 0 {
+            return true;
+        }
+        self.leave();
+        false
+    }
+
+    fn leave(&self) {
+        let _ = update_u64(&self.word, |w| (w as u32 > 0).then(|| w - 1));
+    }
+
+    fn open(&self) {
+        let _ = self.word.fetch_and(!CLOSED, Ordering::AcqRel);
+    }
+
+    fn proven(&self) -> bool {
+        self.proof.load(Ordering::Acquire) & OWED_MASK == 0
+    }
+
+    /// It owes `OWED` good answers from now on.
+    fn distrust(&self) {
+        self.unproven_since.store(0, Ordering::Release);
+        let _ = update_u32(&self.proof, |p| {
+            Some((p & !OWED_MASK).wrapping_add(MARK) | OWED)
+        });
+    }
+
+    /// One good answer.
+    fn proved(&self) {
+        if self.proven() {
+            return;
+        }
+        let _ = update_u32(&self.proof, |p| (p & OWED_MASK > 0).then(|| p - 1));
+    }
+
+    /// Unproven at `now`; ends it when nothing came for `PROOF_WAIT`.
+    fn unproven_at(&self, now: &dyn Fn() -> Tick) -> bool {
+        let p = self.proof.load(Ordering::Acquire);
+        if p & OWED_MASK == 0 {
+            return false;
+        }
+        if p & BUSY != 0 {
+            return true;
+        }
+        let now = now();
+        match self.unproven_since.load(Ordering::Acquire) {
+            0 => self.unproven_since.store(now.0.max(1), Ordering::Release),
+            since if now.since(Tick(since)) >= PROOF_WAIT => {
+                // Any change since `p` was read keeps it unproven.
+                return self
+                    .proof
+                    .compare_exchange(p, p & !OWED_MASK, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// It has not given a good answer yet, and the single place is taken.
+    fn full(&self) -> bool {
+        let p = self.proof.load(Ordering::Acquire);
+        p & OWED_MASK == OWED && p & BUSY != 0
+    }
+
+    /// Requests and WebSockets while the endpoint drains.
+    fn left(&self) -> Option<(u32, u32)> {
+        let word = self.word.load(Ordering::Acquire);
+        let active = word as u32;
+        let websockets = self.websockets.load(Ordering::Acquire).min(active);
+        (word & CLOSED != 0).then_some((active - websockets, websockets))
+    }
+}
+
+/// The single place on an endpoint that has not given a good answer yet;
+/// dropping it gives the place back.
+pub struct Trial {
+    load: Arc<Load>,
+}
+
+impl core::fmt::Debug for Trial {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Trial").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        // In this order: whoever sees the place free starts the wait anew.
+        self.load.unproven_since.store(0, Ordering::Release);
+        let _ = self.load.proof.fetch_and(!BUSY, Ordering::AcqRel);
+    }
+}
+
+/// An endpoint chosen and counted by [`Balancer::choose`].
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct Choice {
+    /// The endpoint. Call [`Balancer::finished`] when the attempt ends.
+    pub endpoint: EndpointId,
+    /// The endpoint is unproven and others are not: when it answers 500 to
+    /// 599, a repeatable request may go to one of those instead
+    /// ([`Balancer::choose_proven`]).
+    pub unproven: bool,
+    /// The place on an endpoint that takes one request at a time. Drop it
+    /// when the response head arrived or the attempt ended.
+    pub trial: Option<Trial>,
+}
+
+/// One WebSocket in an endpoint's count; dropping it gives the place back.
+#[cfg(feature = "ws")]
+pub(crate) struct WebSocketHold {
+    load: Arc<Load>,
+    total: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "ws")]
+impl Drop for WebSocketHold {
+    fn drop(&mut self) {
+        let _ = update_u32(&self.load.websockets, |n| n.checked_sub(1));
+        self.load.leave();
+        let _ = update_u64(&self.total, |n| n.checked_sub(1));
+    }
 }
 
 /// A share of server errors of one.
@@ -102,6 +276,13 @@ pub struct Balancer {
     eligible_count: AtomicU32,
     panic_below: u32,
     request_key: [u64; 2],
+    /// Counts marks and changes of the eligible set. Shared as `Load` is.
+    marks: Arc<AtomicU64>,
+    /// The value of `marks` at which no eligible endpoint was unproven.
+    settled: AtomicU64,
+    /// The unproven share of the pool, in percent, above which the rule for
+    /// unproven endpoints steps aside.
+    max_unproven: u32,
 }
 
 impl core::fmt::Debug for Balancer {
@@ -281,6 +462,9 @@ impl Balancer {
             total_active: Arc::default(),
             eligible_count: AtomicU32::new(0),
             panic_below: u32::from(pool.outlier().panic_below_value()),
+            marks: Arc::new(AtomicU64::new(1)),
+            settled: AtomicU64::new(0),
+            max_unproven: u32::from(pool.outlier().max_unproven_value()),
             request_key: [
                 u64::from_le_bytes([
                     key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
@@ -358,6 +542,7 @@ impl Balancer {
         }
         self.eligible_count
             .store(u32::try_from(count).unwrap_or(u32::MAX), Ordering::Release);
+        let _ = self.marks.fetch_add(1, Ordering::AcqRel);
         count
     }
 
@@ -381,8 +566,173 @@ impl Balancer {
             .or_else(|| self.pick_with(key, &|i| self.usable(i, &[])))
     }
 
+    /// Picks an endpoint for a request and counts it, as
+    /// [`pick`](Balancer::pick) and [`try_start`](Balancer::try_start) do,
+    /// and spares unproven endpoints what cannot be sent again.
+    ///
+    /// An endpoint is unproven from a [`distrust`](Balancer::distrust) until
+    /// it gave five answers below 500 ([`answered`](Balancer::answered)).
+    /// A request that is not `repeatable` (idempotent, with its whole body
+    /// held), and a retry, go to proven endpoints. Until its first good
+    /// answer an unproven endpoint gets one request at a time. The rule steps
+    /// aside when no proven endpoint is left, when more of the pool than
+    /// `Outlier::max_unproven` is unproven, and for an endpoint that got no
+    /// repeatable request for 10 seconds. `now` is called only while an
+    /// endpoint is unproven.
+    ///
+    /// ```
+    /// use proxy_net::core::{Balancer, EndpointId, HealthTable, Tick};
+    /// use proxy_net::{Pool, ProxyBuilder};
+    /// let pool = Pool::new(["10.0.0.1:80", "10.0.0.2:80"]);
+    /// let config = ProxyBuilder::new().pool("app", pool).config()?;
+    /// let pool = config.pool("app").expect("pool");
+    /// let balancer = Balancer::new(pool);
+    /// balancer.refresh(&HealthTable::new(pool));
+    /// balancer.distrust(EndpointId(0));
+    /// // Uploads go to the other one.
+    /// for _ in 0..4 {
+    ///     let c = balancer.choose(None, &[], false, || Tick(1)).expect("choice");
+    ///     assert_eq!(c.endpoint, EndpointId(1));
+    /// }
+    /// // One repeatable request at a time tries it.
+    /// let tries: Vec<_> = (0..4)
+    ///     .filter_map(|_| balancer.choose(None, &[], true, || Tick(1)))
+    ///     .filter(|c| c.trial.is_some())
+    ///     .collect();
+    /// assert_eq!(tries.len(), 1);
+    /// # Ok::<(), proxy_net::ConfigError>(())
+    /// ```
+    pub fn choose(
+        &self,
+        key: Option<u64>,
+        tried: &[EndpointId],
+        repeatable: bool,
+        now: impl Fn() -> Tick,
+    ) -> Option<Choice> {
+        let start = |id| self.try_start(id).then_some(());
+        self.choose_with(key, tried, repeatable, &now, &start)
+            .map(|(choice, ())| choice)
+    }
+
+    /// As [`choose`](Self::choose) for a WebSocket, which cannot be repeated.
+    #[cfg(feature = "ws")]
+    pub(crate) fn choose_websocket(
+        &self,
+        now: impl Fn() -> Tick,
+    ) -> Option<(EndpointId, WebSocketHold)> {
+        self.choose_with(None, &[], false, &now, &|id| self.hold_websocket(id))
+            .map(|(choice, hold)| (choice.endpoint, hold))
+    }
+
+    fn choose_with<T>(
+        &self,
+        key: Option<u64>,
+        tried: &[EndpointId],
+        repeatable: bool,
+        now: &dyn Fn() -> Tick,
+        start: &dyn Fn(EndpointId) -> Option<T>,
+    ) -> Option<(Choice, T)> {
+        loop {
+            let ruled = self.spares_unproven(now);
+            let id = if ruled {
+                let proven = |i: usize| self.members[i].load.proven();
+                let open = |i: usize| proven(i) || repeatable && !self.members[i].load.full();
+                let first: &dyn Fn(usize) -> bool = if tried.is_empty() { &open } else { &proven };
+                self.pick_with(key, &|i| self.usable(i, tried) && first(i))
+                    .or_else(|| self.pick_with(key, &|i| self.usable(i, tried) && open(i)))
+                    .or_else(|| self.pick_with(key, &|i| self.usable(i, &[]) && proven(i)))
+            } else {
+                None
+            }
+            .or_else(|| self.pick(key, tried))?;
+            let load = &self.members[id.index()].load;
+            let mut trial = None;
+            let unproven = ruled && !load.proven();
+            if unproven {
+                match update_u32(&load.proof, |p| {
+                    (p & OWED_MASK == OWED && p & BUSY == 0).then_some(p | BUSY)
+                }) {
+                    Ok(_) => {
+                        trial = Some(Trial {
+                            load: Arc::clone(load),
+                        });
+                    }
+                    // Another request took the place: pick again.
+                    Err(p) if p & OWED_MASK == OWED => continue,
+                    Err(_) => {}
+                }
+            }
+            // A pick that lost against a drain is made again.
+            if let Some(started) = start(id) {
+                let choice = Choice {
+                    endpoint: id,
+                    unproven,
+                    trial,
+                };
+                return Some((choice, started));
+            }
+        }
+    }
+
+    /// Picks a proven endpoint not in `tried` and counts it; `None` when
+    /// there is none.
+    pub fn choose_proven(&self, key: Option<u64>, tried: &[EndpointId]) -> Option<EndpointId> {
+        loop {
+            let ok = |i: usize| self.usable(i, tried) && self.members[i].load.proven();
+            let id = self.pick_with(key, &ok)?;
+            if self.try_start(id) {
+                return Some(id);
+            }
+        }
+    }
+
+    /// True while some eligible endpoint is unproven and the rule for those
+    /// applies. Two loads when none is.
+    fn spares_unproven(&self, now: &dyn Fn() -> Tick) -> bool {
+        // Read before the endpoints: a mark made meanwhile is seen next time.
+        let marks = self.marks.load(Ordering::Acquire);
+        if self.settled.load(Ordering::Acquire) == marks {
+            return false;
+        }
+        let (mut eligible, mut unproven, mut left) = (0u64, 0u64, false);
+        for m in &self.members {
+            if !m.eligible.load(Ordering::Acquire) {
+                continue;
+            }
+            eligible += 1;
+            if m.load.unproven_at(now) {
+                unproven += 1;
+            } else {
+                left |= !m.load.closed();
+            }
+        }
+        if unproven == 0 {
+            self.settled.store(marks, Ordering::Release);
+        }
+        unproven > 0 && left && unproven * 100 <= u64::from(self.max_unproven) * eligible
+    }
+
+    /// Makes `id` unproven: it was added or came back, or it failed. See
+    /// [`choose`](Balancer::choose).
+    pub fn distrust(&self, id: EndpointId) {
+        if let Some(m) = self.members.get(id.index()) {
+            m.load.distrust();
+            let _ = self.marks.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// True until `id` gave the good answers it owes since a
+    /// [`distrust`](Balancer::distrust).
+    pub fn is_unproven(&self, id: EndpointId) -> bool {
+        self.members
+            .get(id.index())
+            .is_some_and(|m| !m.load.proven())
+    }
+
     fn usable(&self, i: usize, exclude: &[EndpointId]) -> bool {
-        self.members[i].eligible.load(Ordering::Acquire) && !exclude.iter().any(|e| e.index() == i)
+        self.members[i].eligible.load(Ordering::Acquire)
+            && !self.members[i].load.closed()
+            && !exclude.iter().any(|e| e.index() == i)
     }
 
     /// True when a ramping endpoint takes this turn (it takes `ramp` percent
@@ -394,7 +744,7 @@ impl Balancer {
 
     /// Starts a slow-start ramp for `id` at `now`: it takes a tenth of its
     /// share, growing as [`update_ramps`](Balancer::update_ramps) runs.
-    pub fn start_ramp(&self, id: EndpointId, now: super::tick::Tick) {
+    pub fn start_ramp(&self, id: EndpointId, now: Tick) {
         if let Some(m) = self.members.get(id.index()) {
             m.ramp.store(10, Ordering::Release);
             m.ramp_since.store(now.0.max(1), Ordering::Release);
@@ -403,7 +753,7 @@ impl Balancer {
 
     /// Moves every running ramp forward to `now` over `over`: from 10 to 100
     /// percent, linearly. Returns true while any ramp is still running.
-    pub fn update_ramps(&self, now: super::tick::Tick, over: core::time::Duration) -> bool {
+    pub fn update_ramps(&self, now: Tick, over: core::time::Duration) -> bool {
         let span = u64::try_from(over.as_nanos()).unwrap_or(u64::MAX).max(1);
         let mut running = false;
         for m in self.members.iter() {
@@ -429,6 +779,7 @@ impl Balancer {
     #[cfg(feature = "client")]
     pub(crate) fn adopt_pool(&mut self, old: &Balancer) {
         self.total_active = Arc::clone(&old.total_active);
+        self.marks = Arc::clone(&old.marks);
         self.counter
             .store(old.counter.load(Ordering::Relaxed), Ordering::Relaxed);
     }
@@ -447,6 +798,43 @@ impl Balancer {
             m.ramp_since
                 .store(o.ramp_since.load(Ordering::Acquire), Ordering::Release);
         }
+    }
+
+    /// Begins an attempt at `id`.
+    #[cfg(feature = "client")]
+    pub(crate) fn attempt(&self, id: EndpointId) -> Option<crate::core::account::Attempt> {
+        let m = self.members.get(id.index())?;
+        Some(crate::core::account::Attempt::start(Arc::clone(&m.load)))
+    }
+
+    /// How the attempts at `id` ended.
+    #[cfg(feature = "client")]
+    pub(crate) fn attempts(&self, id: EndpointId) -> crate::core::account::Attempts {
+        self.members
+            .get(id.index())
+            .map_or_else(Default::default, |m| m.load.attempts.snapshot())
+    }
+
+    /// The count of endpoint `id`, for [`adopt_count`](Self::adopt_count).
+    #[cfg(feature = "client")]
+    pub(crate) fn count_of(&self, id: EndpointId) -> Option<Weak<LoadCount>> {
+        let m = self.members.get(id.index())?;
+        Some(Arc::downgrade(&m.load))
+    }
+
+    /// Continues a count for endpoint `id`, which a change removed and this
+    /// one adds again: requests from before the removal may still run there.
+    /// Everything else about it starts fresh.
+    #[cfg(feature = "client")]
+    pub(crate) fn adopt_count(&mut self, id: EndpointId, count: &Weak<LoadCount>) {
+        let (Some(m), Some(load)) = (self.members.get_mut(id.index()), count.upgrade()) else {
+            return;
+        };
+        load.ewma.store(0, Ordering::Relaxed);
+        load.errors.store(0, Ordering::Relaxed);
+        load.failing.store(false, Ordering::Relaxed);
+        load.open();
+        m.load = load;
     }
 
     /// The slow-start share of `id`, in percent.
@@ -502,10 +890,7 @@ impl Balancer {
                         {
                             return id(if failing { b } else { a });
                         }
-                        let (aa, ab) = (
-                            ma.load.active.load(Ordering::Relaxed),
-                            mb.load.active.load(Ordering::Relaxed),
-                        );
+                        let (aa, ab) = (ma.load.active(), mb.load.active());
                         let pick_b = ab < aa
                             || (ab == aa
                                 && mb.load.ewma.load(Ordering::Relaxed)
@@ -575,6 +960,12 @@ impl Balancer {
             return;
         };
         let error = (500..600).contains(&status);
+        if !error {
+            m.load.proved();
+        } else if !m.load.proven() {
+            // One more is not news to the pool: no new mark there.
+            m.load.distrust();
+        }
         if !error && m.load.errors.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -614,8 +1005,7 @@ impl Balancer {
         let (ma, mb) = (&self.members[a], &self.members[b]);
         let wa = ma.weight * u64::from(ma.ramp.load(Ordering::Relaxed));
         let wb = mb.weight * u64::from(mb.ramp.load(Ordering::Relaxed));
-        u64::from(ma.load.active.load(Ordering::Relaxed)) * wb
-            < u64::from(mb.load.active.load(Ordering::Relaxed)) * wa
+        u64::from(ma.load.active()) * wb < u64::from(mb.load.active()) * wa
     }
 
     fn round_robin(&self, schedule: &[u16], ok: &dyn Fn(usize) -> bool) -> Option<EndpointId> {
@@ -668,7 +1058,7 @@ impl Balancer {
             if !ok(i) {
                 continue;
             }
-            if u64::from(self.members[i].load.active.load(Ordering::Relaxed)) < capacity {
+            if u64::from(self.members[i].load.active()) < capacity {
                 return Some(EndpointId(i as u16));
             }
             let _ = fallback.get_or_insert(i);
@@ -676,10 +1066,88 @@ impl Balancer {
         fallback.map(|i| EndpointId(i as u16))
     }
 
-    /// An exchange started on `id`.
+    /// Counts an exchange on `id` unless the endpoint is draining. `false`
+    /// means nothing was counted and nothing may be sent there: pick again.
+    /// End it with [`finished`](Balancer::finished).
+    ///
+    /// ```
+    /// use proxy_net::core::{Balancer, EndpointId};
+    /// use proxy_net::{Pool, ProxyBuilder};
+    /// let config = ProxyBuilder::new().pool("app", Pool::new(["10.0.0.1:80"])).config()?;
+    /// let balancer = Balancer::new(config.pool("app").expect("pool"));
+    /// let id = EndpointId(0);
+    /// assert!(balancer.try_start(id));
+    /// balancer.drain(id);
+    /// assert!(!balancer.try_start(id));
+    /// assert_eq!(balancer.drained(id), Some((1, 0)));
+    /// balancer.finished(id, 0);
+    /// assert_eq!(balancer.drained(id), Some((0, 0)));
+    /// balancer.restore(id);
+    /// assert_eq!(balancer.drained(id), None);
+    /// # Ok::<(), proxy_net::ConfigError>(())
+    /// ```
+    pub fn try_start(&self, id: EndpointId) -> bool {
+        let Some(m) = self.members.get(id.index()) else {
+            return false;
+        };
+        if !m.load.enter() {
+            return false;
+        }
+        let _ = self.total_active.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Counts a WebSocket on `id` until the returned value is dropped, unless
+    /// the endpoint is draining.
+    #[cfg(feature = "ws")]
+    pub(crate) fn hold_websocket(&self, id: EndpointId) -> Option<WebSocketHold> {
+        let m = self.members.get(id.index())?;
+        if !m.load.enter() {
+            return None;
+        }
+        let _ = self.total_active.fetch_add(1, Ordering::AcqRel);
+        let _ = m.load.websockets.fetch_add(1, Ordering::AcqRel);
+        Some(WebSocketHold {
+            load: Arc::clone(&m.load),
+            total: Arc::clone(&self.total_active),
+        })
+    }
+
+    /// Stops new exchanges on `id`, in every balancer that shares its count.
+    /// [`HealthTable::drain`] and a [`refresh`](Balancer::refresh) keep picks
+    /// away from it; this also stops the ones already picked.
+    pub fn drain(&self, id: EndpointId) {
+        if let Some(m) = self.members.get(id.index()) {
+            let _ = m.load.word.fetch_or(CLOSED, Ordering::AcqRel);
+        }
+    }
+
+    /// Ends a [`drain`](Balancer::drain).
+    pub fn restore(&self, id: EndpointId) {
+        if let Some(m) = self.members.get(id.index()) {
+            m.load.open();
+        }
+    }
+
+    /// What is left on a draining endpoint: requests and WebSockets. Once
+    /// both are 0 they stay 0 until a [`restore`](Balancer::restore). `None`
+    /// when it is not draining, since the count could rise again.
+    pub fn drained(&self, id: EndpointId) -> Option<(u32, u32)> {
+        self.members.get(id.index())?.load.left()
+    }
+
+    /// Open WebSockets on `id`, which [`active`](Balancer::active) includes.
+    pub fn websockets(&self, id: EndpointId) -> u32 {
+        self.members
+            .get(id.index())
+            .map_or(0, |m| m.load.websockets.load(Ordering::Acquire))
+    }
+
+    /// An exchange started on `id`, draining or not; see
+    /// [`try_start`](Balancer::try_start).
     pub fn started(&self, id: EndpointId) {
         if let Some(m) = self.members.get(id.index()) {
-            let _ = m.load.active.fetch_add(1, Ordering::AcqRel);
+            let _ = m.load.word.fetch_add(1, Ordering::AcqRel);
             let _ = self.total_active.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -688,7 +1156,7 @@ impl Balancer {
     /// or 0 when there was none) updates its latency estimate.
     pub fn finished(&self, id: EndpointId, latency_ns: u64) {
         if let Some(m) = self.members.get(id.index()) {
-            let _ = update_u32(&m.load.active, |a| a.checked_sub(1));
+            m.load.leave();
             let _ = update_u64(&self.total_active, |a| a.checked_sub(1));
             if latency_ns > 0 {
                 let _ = update_u64(&m.load.ewma, |old| {
@@ -704,11 +1172,9 @@ impl Balancer {
         }
     }
 
-    /// Active exchanges on `id`.
+    /// Active exchanges on `id`, open WebSockets included.
     pub fn active(&self, id: EndpointId) -> u32 {
-        self.members
-            .get(id.index())
-            .map_or(0, |m| m.load.active.load(Ordering::Acquire))
+        self.members.get(id.index()).map_or(0, |m| m.load.active())
     }
 
     /// The latency estimate of `id`, in nanoseconds (0 before any).
@@ -1097,5 +1563,139 @@ mod tests {
         let b = Balancer::new(&p);
         assert_eq!(b.pick(None, &[]), None);
         assert!(alloc::format!("{b:?}").contains("Balancer"));
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    /// The endpoints that two requests in a row get at `at` seconds.
+    fn both(b: &Balancer, repeatable: bool, at: u64) -> Vec<Choice> {
+        (0..2)
+            .map(|_| b.choose(None, &[], repeatable, || Tick(at * S)))
+            .map(|c| c.expect("choice"))
+            .collect()
+    }
+
+    #[test]
+    fn test_an_unproven_endpoint_nobody_tries_counts_as_proven_after_ten_seconds() {
+        let (b, _) = ready(&pool_of(Pool::new(addrs(2))));
+        let back = EndpointId(0);
+        b.distrust(back);
+        // The wait starts with the first pick that sees it.
+        for at in [100, 105, 109] {
+            assert!(both(&b, false, at).iter().all(|c| c.endpoint != back));
+        }
+        assert!(both(&b, false, 110).iter().any(|c| c.endpoint == back));
+        assert!(!b.is_unproven(back));
+    }
+
+    #[test]
+    fn test_a_mark_is_seen_after_picks_that_found_all_proven() {
+        let (b, _) = ready(&pool_of(Pool::new(addrs(2))));
+        let _ = both(&b, false, 1);
+        b.distrust(EndpointId(0));
+        assert!(both(&b, false, 1).iter().all(|c| c.endpoint.0 == 1));
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn test_a_mark_made_on_the_old_configuration_counts_on_the_new() {
+        let p = pool_of(Pool::new(addrs(2)));
+        let (old, h) = ready(&p);
+        let mut new = Balancer::new(&p);
+        new.adopt_pool(&old);
+        for i in 0..2 {
+            new.adopt(EndpointId(i), &old, EndpointId(i));
+        }
+        let _ = new.refresh(&h);
+        let _ = both(&new, false, 1);
+        // A request that was running across the change fails.
+        old.distrust(EndpointId(0));
+        assert!(both(&new, false, 1).iter().all(|c| c.endpoint.0 == 1));
+    }
+
+    #[test]
+    fn test_a_repeatable_request_starts_the_ten_seconds_again() {
+        let (b, _) = ready(&pool_of(Pool::new(addrs(2))));
+        let back = EndpointId(0);
+        b.distrust(back);
+        let tried = both(&b, true, 100);
+        assert_eq!(tried.iter().filter(|c| c.trial.is_some()).count(), 1);
+        // While that one runs, however long it takes, the rule holds.
+        for at in [111, 200] {
+            assert!(both(&b, false, at).iter().all(|c| c.endpoint != back));
+            assert!(both(&b, true, at).iter().all(|c| c.endpoint != back));
+        }
+        drop(tried);
+        for at in [201, 210] {
+            assert!(both(&b, false, at).iter().all(|c| c.endpoint != back));
+        }
+        assert!(both(&b, false, 211).iter().any(|c| c.endpoint == back));
+    }
+
+    #[test]
+    fn test_an_error_starts_the_five_answers_again() {
+        let (b, _) = ready(&pool_of(Pool::new(addrs(2))));
+        let id = EndpointId(0);
+        b.answered(id, 500);
+        assert!(!b.is_unproven(id), "an error alone is the application's");
+        b.distrust(id);
+        for status in [200, 302, 404, 499, 500, 200, 200, 200, 200] {
+            b.answered(id, status);
+            assert!(b.is_unproven(id));
+        }
+        b.answered(id, 200);
+        assert!(!b.is_unproven(id));
+    }
+
+    #[test]
+    fn test_a_retry_goes_to_a_proven_endpoint_first() {
+        let (b, _) = ready(&pool_of(Pool::new(addrs(3))));
+        b.distrust(EndpointId(0));
+        let next = |tried: &[EndpointId]| {
+            let c = b.choose(None, tried, true, || Tick(1)).expect("choice");
+            c.endpoint.0
+        };
+        for _ in 0..6 {
+            assert_eq!(next(&[EndpointId(1)]), 2);
+            // Then the one not tried yet, before one that was.
+            assert_eq!(next(&[EndpointId(1), EndpointId(2)]), 0);
+        }
+        assert_eq!(b.choose_proven(None, &[EndpointId(1)]), Some(EndpointId(2)));
+        let all = [EndpointId(1), EndpointId(2)];
+        assert_eq!(b.choose_proven(None, &all), None);
+    }
+
+    #[test]
+    fn test_every_policy_spares_an_unproven_endpoint() {
+        let hash = Balance::ConsistentHash {
+            key: HashKey::ClientAddress,
+            load_percent: 0,
+        };
+        for policy in [
+            Balance::RoundRobin,
+            Balance::LeastConnections,
+            Balance::PowerOfTwo,
+            Balance::Random,
+            Balance::First,
+            hash,
+        ] {
+            let (b, _) = ready(&pool_of(Pool::new(addrs(4)).balance(policy.clone())));
+            b.distrust(EndpointId(0));
+            let mut places = Vec::new();
+            for k in 0..200 {
+                let upload = b.choose(Some(k * 7919), &[], false, || Tick(1));
+                assert_ne!(upload.expect("choice").endpoint.0, 0, "{policy:?}");
+                // Not in step with the uploads, or round robin gives the
+                // reads the same turns each time.
+                for _ in 0..k % 3 {
+                    let read = b.choose(Some(k * 7919), &[], true, || Tick(1));
+                    let read = read.expect("choice");
+                    if read.endpoint.0 == 0 {
+                        places.push(read.trial.expect("a place"));
+                    }
+                }
+            }
+            assert_eq!(places.len(), 1, "{policy:?}");
+        }
     }
 }

@@ -93,10 +93,22 @@
 ## v0.9.3 - Upgrades (2027-01-01)
 - [x] An upgrade that is not completed closes its upstream side at once (D-099).
 
-## v0.10.0 - Unix-Socket Upstream and Rolling Restarts
+## v0.10.0 - Unix-Socket Upstream and Rolling Restarts (2027-01-02)
 Moved from 0.9 (D-092): it waits for three additions to net-io's `UnixConnection` (a connect with a timeout, a probe, the socket handed out), and the current libraries did not need to wait with it.
-- [ ] A Unix-socket upstream (D-088): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamRefused` and an observer event, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.
-- [ ] The calls a rolling restart needs (D-093): `wait_drained(pool, endpoint, within)`, which says empty, how much is left when the time runs out, or that it cannot know; `restore_endpoint(pool, endpoint)`, which ends a drain and lets the health checks readmit the server; `ready()`, whether this proxy is fit to serve. They stand on one count per server that survives reloads and includes bridged WebSockets.
+- [x] A Unix-socket upstream (D-088, D-104): an endpoint that is a socket path, dialed through net-io's `UnixConnection`, with the upstream's peer credentials checked against an expected user (and optionally group) before the first byte is written; a mismatch is an `UpstreamPeer` in the observer's `retry` and `finished`, never a fallback. An application that listens only on a Unix socket in a private folder, refusing other users, can then sit behind the proxy on a single host without opening a TCP port. Unix only; on Windows the endpoint kind is refused when the configuration is built.
+- [x] The calls a rolling restart needs (D-093, D-100): `wait_drained(pool, endpoint, within)`, which says empty, how much is left when the time runs out, or that it cannot know; `restore_endpoint(pool, endpoint)`, which ends a drain and lets the health checks readmit the server; `ready()`, whether this proxy is fit to serve. They stand on one count per server that survives reloads and includes bridged WebSockets.
+- [x] A server that was added or came back gets only requests that can be sent again, one at a time until its first good answer (D-102).
+- [x] An account of how every request and every attempt at a server ended, and the exchange walked over every order of events (D-103). The server's own count beside it waits for serve-net.
+- [x] The time a healthy server takes to reach its full share, measured in CI with and without a slow start, in `docs/OPERATIONS.md`.
+- [x] The idle time starts again with each piece of a response (D-105).
+
+Left for 0.10.1, each with its reason:
+- [ ] `Inbound::request_timeout`: an upload through `serve` has serve-net's 30 s, with no setting for it. It adds to the API, and comes with an upload and a download end to end that take longer than the limit.
+- [ ] `Timeouts::total` for an upload past `request_buffer`, measured from the moment the server had all of it.
+- [ ] An upload past `request_buffer` gets a 502 when the connect is refused, though nothing was sent and the held part could go to another server. Old, and a test holds it to that on purpose; it needs a second look at what may be repeated.
+- [ ] One failure counts twice when the retry budget refuses the retry. Old; it changes how soon servers are ejected, so it goes with the next two.
+- [ ] What a 5xx says about a server, for one that is unproven and for the statuses in `Retry::on_status`: one rule for both, decided together with the item before.
+- [ ] An answer that arrives before an upload is complete is lost when the server closes: net-io cannot read after a failed send. It needs a look for waiting bytes that `UpstreamIo` does not have yet.
 
 ## v0.11.0 - Beta
 Moved from 0.9 (D-092): the API freezes after its last planned addition, and the soak and the review run on the frozen code. The freeze also waits for the event loop (G-11), which may change what a `Connector` has to offer.

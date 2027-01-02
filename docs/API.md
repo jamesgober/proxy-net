@@ -15,7 +15,7 @@
 <br>
 
 > Every public item of `proxy-net`: what it does, its parameters, its errors,
-> and examples. **Version `0.9.3`.** This file is the API
+> and examples. **Version `0.10.0`.** This file is the API
 > contract: items marked *shipped* are in this build; items marked with a
 > later version are the locked shape of what comes next, and their names and
 > signatures change only with a migration note.
@@ -41,6 +41,7 @@
   - [`ProxyError`](#proxyerror)
 - [Live changes](#live-changes)
   - [`reload`, `set_endpoints`, `drain_endpoint`](#reload-set_endpoints-drain_endpoint)
+  - [`wait_drained`, `drained`, `restore_endpoint`, `ready`](#wait_drained-drained-restore_endpoint-ready)
   - [`Discovery`, `StaticDiscovery`, `DnsDiscovery`](#discovery-staticdiscovery-dnsdiscovery)
 - [Upstream protocols](#upstream-protocols)
   - [`ProxyProtocol`](#proxyprotocol)
@@ -120,7 +121,7 @@ proxy-net receives requests that serve-net has already admitted, picks an upstre
 | 0.8.0 | serve-net 0.10 (re-exported as `proxy_net::serve_net`), `Inbound::ingress`, `Limits::max_exchanges` enforced (`ProxyStats::active`, `LimitKind::Exchanges`), `ResponseStart::body_len`, `HealthCheck::header`; a kept connection closed before answering is retried (*shipped*) |
 | 0.9.0 | serve-net 0.12, tls-net 0.13; late health checks left out (`Observer::health_check_discarded`); `RefusalKind::Protocol`: HTTP/2 is not supported on a server of your own (*shipped*) |
 | 0.9.1 | what is measured on an endpoint stays across live changes; `Balancer::answered` and `is_failing`, `EndpointHealth::failing` (*shipped*) |
-| 0.10.0 | an upstream behind a Unix socket, with a check of the user it runs as |
+| 0.10.0 | `EndpointAddr::Unix`, `Pool::unix_peer`, `ErrorClass::UpstreamPeer`; `wait_drained`, `drained`, `restore_endpoint`, `ready`; unproven servers; `EndpointHealth::attempts`, `ProxyStats::requests`; `core::FieldSource` |
 
 ### Features
 
@@ -237,10 +238,18 @@ pub struct EndpointHealth { pub addr: EndpointAddr, pub state: EndpointState, pu
                             pub active: u32, pub open: u32, pub idle: u32, pub latency_ns: u64,
                             pub ramp: u32,    // slow-start share in percent, 100 when not ramping
                             pub adaptive_limit: Option<u32>,   // 0.7: the adaptive limit, when on
-                            pub failing: bool }   // 0.9.1: answers far more 5xx than the best endpoint
+                            pub failing: bool,   // 0.9.1: answers far more 5xx than the best endpoint
+                            pub unproven: bool,    // 0.10: back or added, and not five good answers yet
+                            pub attempts: Attempts }   // 0.10: how the attempts at it ended
+pub struct Attempts { pub started: u64, pub answered: u64, pub cut: u64, pub repeated: u64,   // 0.10
+                      pub lost: u64, pub unsent: u64, pub abandoned: u64, pub unaccounted: u64 }
+pub struct Requests { pub started: u64, pub answered: u64, pub refused: u64, pub failed: u64,  // 0.10
+                      pub left: u64, pub unaccounted: u64 }
+// both: pub fn running(&self) -> u64
 pub struct ProxyStats { pub exchanges: u64, pub succeeded: u64, pub failed: u64, pub retries: u64,
                         pub refused: u64, pub desyncs: u64,
-                        pub active: u64 }   // 0.8: exchanges in flight, at most Limits::max_exchanges
+                        pub active: u64,    // 0.8: exchanges in flight, at most Limits::max_exchanges
+                        pub requests: Requests }   // 0.10: how the requests ended
 ```
 
 ```rust,no_run
@@ -327,6 +336,7 @@ impl Inbound {
 - Behind a load balancer or another proxy every client arrives from a few addresses: raise `max_per_source` to what each of them carries. Connections past the connection cap (`max_connections`, or three quarters of the workers: 192 of 256) are answered 503; a per-source cap above the workers themselves is refused at start.
 - `read_buffer` (0.7) is what each client connection reads into, 16 KiB by default. 4 KiB brings an active exchange from about 27 KiB of heap to about 15 KiB and halves upload throughput per connection (about 500 MiB/s against 1.1 GB/s); see `docs/PERFORMANCE.md`.
 - `ingress` (0.8): behind a load balancer or another proxy, the trusted front end and how it names the client (`X-Forwarded-For`, another forwarded field, or the PROXY protocol), as serve-net's `Ingress`. The client the forwarding headers write is then the one the front end names, and append mode keeps the trusted hops (D-080). A trusted peer that names no client is refused. `serve_net` is re-exported for these types.
+- There is no setting yet for serve-net's `request_timeout`: 30 s from the first byte of a request to the end of its body. A longer upload gets a 408 or is cut off, whatever the pool's timeouts say. For uploads that take longer, use a serve-net server of your own with `Limits::request_timeout` (up to 1 h) and [`Proxy::service`](#proxy).
 - A zero setting, or a read buffer that is not a power of two from 1 KiB to 64 KiB, is refused with `ProxyError::Inbound`.
 
 ```rust
@@ -366,6 +376,32 @@ handle.set_endpoints("default", &[proxy_net::Endpoint::parse("127.0.0.1:3001")?]
 handle.reload(proxy_net::ProxyBuilder::new().pool("default", proxy_net::Pool::new(["127.0.0.1:3002"])))?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+### `wait_drained`, `drained`, `restore_endpoint`, `ready`
+
+*0.10, feature `client`.*
+
+```rust,ignore
+impl ProxyHandle {
+    pub fn wait_drained(&self, pool: &str, endpoint: &EndpointAddr, within: Duration) -> Drained;
+    pub fn drained(&self, pool: &str, endpoint: &EndpointAddr) -> Drained;
+    pub fn restore_endpoint(&self, pool: &str, endpoint: &EndpointAddr) -> bool;
+    pub fn ready(&self) -> Readiness;
+}
+
+pub enum Drained { Empty { attempts: Attempts }, Left { requests: u32, websockets: u32 }, Unknown(DrainUnknown) }
+pub enum DrainUnknown { NoSuchEndpoint, NotDraining }
+pub struct Readiness { pub listening: Listening, pub pools: Vec<PoolReadiness> }
+pub enum Listening { No, Yes, Elsewhere, Stopping }
+pub struct PoolReadiness { pub name: Box<str>, pub healthy: usize }
+```
+
+- `Empty` holds until the drain ends: nothing of this proxy runs on the endpoint, and nothing will start there. Requests from before a live change count too. Its `attempts` say how everything sent there ended; `wait_drained` waits up to a second more when a request that left is between two attempts, until it is known whether it was sent again.
+- `Left` is what remains when `within` is over, or now for `drained`, which does not wait.
+- `Unknown` is an answer at once: the endpoint is not in the configuration, or it is not draining, so its count could rise at any moment. A `restore_endpoint` while another thread waits ends that wait with `NotDraining`. An endpoint removed while a thread waits is followed to its end; ask before you remove it, not after.
+- `restore_endpoint` makes the endpoint `Unknown` with no history. With active checks it takes traffic once it passed them, and with a slow start it ramps up. `false` when there is no such endpoint or it was not draining.
+- `Readiness::is_ready` is true when the proxy listens (`Yes`, or `Elsewhere` for a server of your own, which the proxy does not see into) and every pool has a healthy endpoint.
+- All of these know this proxy only. Two proxies in front of a server each have to be asked.
 
 ### `Discovery`, `StaticDiscovery`, `DnsDiscovery`
 
@@ -421,6 +457,22 @@ use proxy_net::{Pool, ProxyProtocol};
 let pool = Pool::new(["10.0.0.1:80"]).proxy_protocol(ProxyProtocol::v2());
 # let _ = pool;
 ```
+
+### `UnixPeer`
+
+*0.10.* Who has to be listening on the Unix sockets of a pool: see [Servers behind a Unix socket](OPERATIONS.md#servers-behind-a-unix-socket).
+
+```rust,ignore
+impl UnixPeer {
+    pub fn user(uid: u32) -> UnixPeer;
+    pub fn group(self, gid: u32) -> UnixPeer;   // the group as well
+    pub fn any() -> UnixPeer;
+}
+impl Pool { pub fn unix_peer(self, peer: UnixPeer) -> Pool; }
+impl TcpConnector { pub fn unix_peer(self, peer: UnixPeer) -> TcpConnector; }   // without it, sockets are refused
+```
+
+A connector of your own gets `EndpointAddr::Unix` as it is and has to check the listener itself.
 
 ### `UpstreamTls`, `UpstreamRoots`, `TlsConnector`
 
@@ -761,7 +813,7 @@ impl Endpoint {
 impl FromStr for Endpoint { type Err = ConfigError; }
 ```
 
-`parse` reads `host:port`, `ip:port`, and `[ipv6]:port`. Host names follow RFC 1123 (labels of 1 to 63 letters, digits, and hyphens, not starting or ending with a hyphen, at most 253 bytes, the last label not all digits) and are stored in lowercase without a trailing dot. Refused: IPv6 zone ids, unbracketed IPv6, userinfo, paths, queries, fragments, a port of 0 or above 65,535, a port with a sign or a leading zero, an IPv4 address with a leading zero, and any byte outside letters, digits, `.`, `-`, `:`, `[`, `]`.
+`parse` reads `host:port`, `ip:port`, `[ipv6]:port`, and from 0.10 `unix:` with the absolute path of a socket (no control characters, at most 103 bytes, 107 on Linux). Host names follow RFC 1123 (labels of 1 to 63 letters, digits, and hyphens, not starting or ending with a hyphen, at most 253 bytes, the last label not all digits) and are stored in lowercase without a trailing dot. Refused: IPv6 zone ids, unbracketed IPv6, userinfo, paths, queries, fragments, a port of 0 or above 65,535, a port with a sign or a leading zero, an IPv4 address with a leading zero, and any byte outside letters, digits, `.`, `-`, `:`, `[`, `]`.
 
 The tier sets failover: tier 1 takes traffic only when tier 0 has no healthy endpoint (from 0.3).
 
@@ -787,7 +839,8 @@ Errors: `EndpointSyntax(kind)`; `weight`, `tier`, and `max_connections` are chec
 *Shipped.*
 
 ```rust,ignore
-pub enum EndpointAddr { Ip(SocketAddr), Name { host: Box<str>, port: u16 } }
+pub enum EndpointAddr { Ip(SocketAddr), Name { host: Box<str>, port: u16 },
+                       Unix(Box<str>) }   // 0.10: port() is 0, host_name() None
 impl EndpointAddr {
     pub fn port(&self) -> u16;
     pub fn host_name(&self) -> Option<&str>;
@@ -934,6 +987,7 @@ impl Pool {
     pub fn limits(self, limits: PoolLimits) -> Pool;
     pub fn proxy_protocol(self, version: ProxyProtocol) -> Pool;   // 0.5.0
     pub fn tls(self, tls: UpstreamTls) -> Pool;                    // 0.5.0
+    pub fn unix_peer(self, peer: UnixPeer) -> Pool;                // 0.10.0, needed with a `unix:` endpoint
     pub fn slow_start(self, ramp: Duration) -> Pool;               // 0.5.0
     pub fn discovery(self, source: impl Discovery) -> Pool;        // 0.5.0, feature `client`
     pub fn discovery_allow(self, ranges: &[&str]) -> Pool;         // 0.5.0
@@ -1023,6 +1077,7 @@ An origin behind a trusted-proxy ingress (serve-net's `Ingress::Proxy`, for one)
 | `max_ejection` | 300 s | the cap |
 | `max_ejected` | 50% | most of a pool ejected at once |
 | `panic_below` | 50% | below this share of healthy endpoints, balance over all of them; 0 turns it off |
+| `max_unproven` (0.10) | 50% | most of a pool unproven before the rule for unproven servers steps aside; 0 turns the rule off |
 
 ### `Retry`
 
@@ -1047,6 +1102,8 @@ An origin behind a trusted-proxy ingress (serve-net's `Ingress::Proxy`, for one)
 | `write_idle` (a write making no progress) | 60 s |
 | `total` | none; at least `connect` when set |
 | `tunnel_idle` (bridged WebSocket) | 300 s |
+
+`total` covers every attempt and the whole response, so it also ends event streams and long downloads: give those a pool without it. WebSockets ignore it. Without it a response lasts as long as bytes come.
 
 ### `PoolLimits`
 
@@ -1198,6 +1255,11 @@ impl Balancer {
     pub fn hash(&self, bytes: &[u8]) -> u64;               // hash of a request key, this balancer's key
     pub fn refresh(&self, health: &HealthTable) -> usize;  // returns the number eligible
     pub fn pick(&self, key: Option<u64>, exclude: &[EndpointId]) -> Option<EndpointId>;
+    pub fn choose(&self, key: Option<u64>, tried: &[EndpointId], repeatable: bool,
+                  now: impl Fn() -> Tick) -> Option<Choice>;             // 0.10: picks and counts
+    pub fn choose_proven(&self, key: Option<u64>, tried: &[EndpointId]) -> Option<EndpointId>; // 0.10
+    pub fn distrust(&self, id: EndpointId);                // 0.10: added, came back, or failed
+    pub fn is_unproven(&self, id: EndpointId) -> bool;     // 0.10
     pub fn started(&self, id: EndpointId);
     pub fn answered(&self, id: EndpointId, status: u16);   // 0.9.1: what the endpoint answered
     pub fn is_failing(&self, id: EndpointId) -> bool;      // 0.9.1
@@ -1219,6 +1281,8 @@ impl Balancer {
 | `First` | the first eligible endpoint in order |
 
 `answered` (0.9.1) keeps each endpoint's share of 500 to 599 answers, a moving average with a weight of 1/32. While an endpoint's share is at least 25 points above that of the best eligible endpoint, `LeastConnections` and `PowerOfTwo` give it at most the share of its weight. The other policies do not look at how busy an endpoint is, so nothing changes for them.
+
+`choose` (0.10) picks as `pick` does, counts the exchange, and spares unproven endpoints what cannot be sent again: see [Health checks and ejection](OPERATIONS.md#health-checks-and-ejection) for the rule. `Choice { endpoint, unproven, trial }`: `unproven` says that a 500 to 599 from it may be tried again on a proven endpoint (`choose_proven`), and `trial` is the single place on an endpoint that has not given a good answer yet. Drop it when the response head arrived or the attempt ended; dropping gives the place back. `now` is called only while an endpoint is unproven. `pick` ignores the rule.
 
 The eligible set is the healthy endpoints of the lowest tier that has one. When the healthy share of the pool is below `Outlier::panic_below`, every endpoint that is not draining in the lowest tier is eligible instead. `exclude` (the endpoints a retry already tried) is honoured when another endpoint is eligible.
 
@@ -1417,15 +1481,16 @@ impl Exchange {
     pub fn is_over(&self) -> bool;
 }
 pub enum Event { Start, Picked(EndpointId), NoEndpoint, Connected, ConnectFailed(ErrorClass), Sent, Progress,
-                 ResponseHead(u16), ResponseEnd { reusable: bool }, UpstreamFailed(ErrorClass), ClientGone,
+                 ResponseHead(u16), UnprovenError(u16), ResponseEnd { reusable: bool }, UpstreamFailed(ErrorClass), ClientGone,
                  RetryGranted, RetryDenied, Tick }
 pub enum Action { Pick { attempt }, Connect { endpoint, deadline }, Send { deadline }, Wait { deadline },
-                  Relay { deadline }, Retry { class }, Backoff { endpoint, until }, Finish { endpoint, reuse },
+                  Relay { deadline }, Retry { class }, SecondTry, Backoff { endpoint, until }, Finish { endpoint, reuse },
                   Fail { class, status }, Nothing }
 ```
 
 Rules the machine holds (each covered by property tests and a fuzz target):
 
+- an unproven endpoint that answers 500 to 599 (`UnprovenError`, 0.10) gives `SecondTry`, once, under the rules of a retry: choose a proven endpoint, ask the budget, and answer `RetryGranted` or `RetryDenied`; when denied, the response that is here is relayed;
 - a retry is offered only when the body is held (`replayable`), before any response byte was relayed, after a retryable failure (connect, TLS, a reset before the response, a connect timeout, or a status in `Retry::on_status`), and within `Retry::attempts`; the caller asks the budget and answers `RetryGranted` or `RetryDenied`;
 - a failure while connecting is retried for any method, since the request never left the proxy (0.4); once the request may have reached the upstream, only idempotent methods are retried;
 - a timeout after the request was sent is never retried: the upstream may still be working on it;
@@ -1459,6 +1524,7 @@ assert_eq!(
 | Class | Status | Retryable | Counts against health |
 |---|---|---|---|
 | `Connect`, `Tls` | 502 | yes | yes |
+| `UpstreamPeer` (0.10: the wrong user listens on a Unix socket; nothing was sent) | 502 | yes | yes |
 | `UpstreamReset` | 502 | yes (before any response byte) | yes |
 | `UpstreamStatus` (a status in `Retry::on_status`) | 502 | yes | yes |
 | `UpstreamProtocol`, `Desync` | 502 | no | yes |

@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "proxy-net"
-version = "0.9.3"
+version = "0.10.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -88,8 +88,8 @@ ws = ["serve", "serve-net/ws", "dep:ws-net"]
 parse-net = { version = "0.9.3", default-features = false, features = ["alloc"] }
 # The upstream HTTP/1.1 client (`ClientConn`), sans-IO.
 http-net = { version = "0.10.1", default-features = false, optional = true }
-# Outbound TCP connections, deadlines, and the PROXY encoders.
-net-io = { version = "0.8.14", default-features = false, features = ["proxy"], optional = true }
+# Outbound TCP and Unix-socket connections, deadlines, and the PROXY encoders.
+net-io = { version = "0.8.18", default-features = false, features = ["proxy", "local"], optional = true }
 # The inbound engine.
 serve-net = { version = "0.12.9", default-features = false, features = ["http1"], optional = true }
 # TLS to upstreams. Its net-io seam is off: proxy-net drives the stream over

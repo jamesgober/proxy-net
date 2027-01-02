@@ -75,6 +75,10 @@ pub enum ErrorClass {
     Connect,
     /// The TLS handshake with the upstream failed.
     Tls,
+    /// The process behind a Unix socket is not the one its pool expects
+    /// ([`Pool::unix_peer`](crate::Pool::unix_peer)); nothing was sent to it
+    /// (0.10).
+    UpstreamPeer,
     /// A timeout expired.
     Timeout(TimeoutKind),
     /// The upstream's response could not be parsed.
@@ -107,6 +111,7 @@ impl ErrorClass {
         Some(match self {
             ErrorClass::Connect
             | ErrorClass::Tls
+            | ErrorClass::UpstreamPeer
             | ErrorClass::UpstreamProtocol
             | ErrorClass::UpstreamReset
             | ErrorClass::UpstreamStatus
@@ -127,7 +132,7 @@ impl ErrorClass {
     }
 
     /// True for the failures a retry may fix: the request certainly did not
-    /// reach an application (connect, TLS), or the connection ended before
+    /// reach an application (connect, TLS, the wrong user), or the connection ended before
     /// any response byte (reset), or the upstream asked for it by status.
     /// Timeouts after the request was sent are not retried: the upstream may
     /// still be working on it.
@@ -136,6 +141,7 @@ impl ErrorClass {
             self,
             ErrorClass::Connect
                 | ErrorClass::Tls
+                | ErrorClass::UpstreamPeer
                 | ErrorClass::UpstreamReset
                 | ErrorClass::UpstreamStatus
                 | ErrorClass::Timeout(TimeoutKind::Connect)
@@ -149,6 +155,7 @@ impl ErrorClass {
             self,
             ErrorClass::Connect
                 | ErrorClass::Tls
+                | ErrorClass::UpstreamPeer
                 | ErrorClass::UpstreamProtocol
                 | ErrorClass::UpstreamReset
                 | ErrorClass::UpstreamStatus
@@ -163,6 +170,9 @@ impl fmt::Display for ErrorClass {
         f.write_str(match self {
             ErrorClass::Connect => "the upstream could not be reached",
             ErrorClass::Tls => "the TLS handshake with the upstream failed",
+            ErrorClass::UpstreamPeer => {
+                "another user than expected listens on the upstream's socket"
+            }
             ErrorClass::Timeout(TimeoutKind::Connect) => "connecting to the upstream timed out",
             ErrorClass::Timeout(TimeoutKind::ResponseHead) => "the upstream did not answer in time",
             ErrorClass::Timeout(TimeoutKind::ReadIdle) => "the upstream stopped sending",
@@ -222,9 +232,10 @@ mod tests {
 
     use super::*;
 
-    const ALL: [ErrorClass; 23] = [
+    const ALL: [ErrorClass; 24] = [
         ErrorClass::Connect,
         ErrorClass::Tls,
+        ErrorClass::UpstreamPeer,
         ErrorClass::Timeout(TimeoutKind::Connect),
         ErrorClass::Timeout(TimeoutKind::ResponseHead),
         ErrorClass::Timeout(TimeoutKind::ReadIdle),

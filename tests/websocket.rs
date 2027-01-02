@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-use proxy_net::{Pool, ProxyBuilder, Route, Running};
+use proxy_net::{Endpoint, Pool, ProxyBuilder, Route, Running};
 use ws_net::{AcceptPolicy, ClientHandshake, CloseCode, Message, blocking};
 
 /// A WebSocket upstream that echoes every data message, choosing `chat`
@@ -232,27 +232,25 @@ fn test_pipelined_messages_all_come_back() {
 }
 
 #[test]
-fn test_an_upgrade_that_is_not_completed_closes_its_upstream_side() {
+fn test_an_upgrade_that_cannot_be_accepted_never_reaches_the_upstream() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let up = listener.local_addr().expect("addr");
-    let (ended, ends) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let ended = ended.clone();
-            std::thread::spawn(move || {
-                if let Ok((mut ws, _)) = blocking::accept_with(stream, &AcceptPolicy::new()) {
-                    while ws.read().is_ok() {}
-                }
-                let _ = ended.send(());
-            });
-        }
-    });
     let (_p, addr) = proxy_to(up);
+    const KEY: &str = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    const GOOD: &str = "Sec-WebSocket-Version: 13\r\n";
     for lines in [
-        "Sec-WebSocket-Version: 13\r\n",
-        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: short\r\n",
-        "Sec-WebSocket-Version: 7\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        GOOD.to_string(),
+        KEY.to_string(),
+        format!("{GOOD}Sec-WebSocket-Key: short\r\n"),
+        format!("{GOOD}Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZ!==\r\n"),
+        format!("{GOOD}{KEY}{KEY}"),
+        format!("{GOOD}{GOOD}{KEY}"),
+        format!("Sec-WebSocket-Version: 7\r\n{KEY}"),
+        format!("{GOOD}{KEY}Sec-WebSocket-Protocol: a b\r\n"),
+        format!("{GOOD}{KEY}Sec-WebSocket-Protocol: {}\r\n", "a,".repeat(70)),
+        format!("{GOOD}{KEY}Sec-WebSocket-Extensions: ;;\r\n"),
+        format!("{GOOD}{KEY}Origin: http://a b\r\n"),
+        format!("{GOOD}{KEY}Origin: http://a\r\nOrigin: http://a\r\n"),
     ] {
         let mut s = TcpStream::connect(addr).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(5)))
@@ -264,8 +262,39 @@ fn test_an_upgrade_that_is_not_completed_closes_its_upstream_side() {
         .expect("write");
         let mut head = [0u8; 12];
         s.read_exact(&mut head).expect("answer");
-        assert_eq!(&head, b"HTTP/1.1 400");
-        ends.recv_timeout(Duration::from_secs(10))
-            .expect("the upstream side closed");
+        let status = String::from_utf8_lossy(&head[9..]).into_owned();
+        // 403: serve-net's answer to an origin that is not its own.
+        assert!(status == "400" || status == "403", "{lines}: {status}");
     }
+    // A connection made for one of them would be waiting here by now.
+    listener.set_nonblocking(true).expect("nonblocking");
+    let waiting = listener.accept().map(|_| ()).map_err(|e| e.kind());
+    assert_eq!(waiting, Err(std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn test_upgrades_skip_a_server_that_just_came_back() {
+    let (a, b) = (echo_upstream(), echo_upstream());
+    let running = ProxyBuilder::new()
+        .pool("app", Pool::new([a.to_string(), b.to_string()]))
+        .route(Route::any().to("app").websocket(true))
+        .build()
+        .expect("build")
+        .serve("127.0.0.1:0")
+        .expect("serve");
+    let h = running.handle();
+    let back = Endpoint::parse(&b.to_string()).expect("endpoint");
+    assert!(h.drain_endpoint("app", back.addr()) && h.restore_endpoint("app", back.addr()));
+    let addr = running.local_addr().expect("addr");
+    let open: Vec<_> = (0..4)
+        .map(|_| {
+            let s = TcpStream::connect(addr).expect("connect");
+            let hs = ClientHandshake::try_new().expect("handshake");
+            blocking::connect_with(s, "a.test", "/", &hs).expect("open")
+        })
+        .collect();
+    let pool = &h.health().pools[0];
+    let counts: Vec<u32> = pool.endpoints.iter().map(|e| e.websockets).collect();
+    assert_eq!(counts, [4, 0]);
+    drop(open);
 }

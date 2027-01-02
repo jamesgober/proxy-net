@@ -33,6 +33,8 @@ struct Slots {
     open: u32,
     pending: u32,
     max_open: u32,
+    /// The endpoint drains: no connection is kept for later.
+    draining: bool,
 }
 
 /// The connections of one endpoint.
@@ -160,7 +162,10 @@ impl EndpointConns {
         if reuse {
             let _ = conn.http.shrink_idle();
             let mut slots = self.lock();
-            if (slots.idle.len() as u64) < u64::from(max_idle) && slots.open <= slots.max_open {
+            if !slots.draining
+                && (slots.idle.len() as u64) < u64::from(max_idle)
+                && slots.open <= slots.max_open
+            {
                 slots.idle.push(Idle {
                     conn,
                     since: Instant::now(),
@@ -213,6 +218,18 @@ impl EndpointConns {
     pub(crate) fn counts(&self) -> (u32, u32) {
         let slots = self.lock();
         (slots.open, slots.idle.len() as u32)
+    }
+
+    /// The endpoint drains: idle connections close now, and the others as
+    /// their requests end.
+    pub(crate) fn drain(&self) {
+        self.lock().draining = true;
+        self.close_idle();
+    }
+
+    /// The drain is over: connections are kept again.
+    pub(crate) fn restore(&self) {
+        self.lock().draining = false;
     }
 
     /// Closes every idle connection (a drain, or the proxy stopping).

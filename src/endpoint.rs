@@ -15,8 +15,20 @@ const MAX_LEN: usize = 253 + 1 + 5;
 /// The default cap on connections to one endpoint.
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
 
-/// The address of an upstream endpoint: an IP address and port, or a host name
-/// and port that is resolved when connections are made.
+/// The longest path a socket address holds: 108 bytes with its end on Linux,
+/// 104 on the other systems.
+const MAX_SOCKET_PATH: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+    107
+} else {
+    103
+};
+
+/// What the text of a Unix socket's endpoint starts with.
+const UNIX: &[u8] = b"unix:";
+
+/// The address of an upstream endpoint: an IP address and port, a host name
+/// and port that is resolved when connections are made, or the path of a Unix
+/// socket.
 ///
 /// `Display` writes the form [`Endpoint::parse`] reads back.
 ///
@@ -41,10 +53,14 @@ pub enum EndpointAddr {
         /// The port.
         port: u16,
     },
+    /// The absolute path of a Unix socket on this host, written
+    /// `unix:/run/app/http.sock` (0.10). Its pool says who may be listening
+    /// there: see [`Pool::unix_peer`](crate::Pool::unix_peer).
+    Unix(Box<str>),
 }
 
 impl EndpointAddr {
-    /// The port.
+    /// The port; 0 for a Unix socket, which has none.
     ///
     /// ```
     /// let e = proxy_net::Endpoint::parse("db.internal:5432")?;
@@ -55,10 +71,11 @@ impl EndpointAddr {
         match self {
             EndpointAddr::Ip(a) => a.port(),
             EndpointAddr::Name { port, .. } => *port,
+            EndpointAddr::Unix(_) => 0,
         }
     }
 
-    /// The host name, or `None` for an IP address.
+    /// The host name, or `None` for an IP address or a Unix socket.
     ///
     /// ```
     /// let e = proxy_net::Endpoint::parse("db.internal:5432")?;
@@ -68,7 +85,7 @@ impl EndpointAddr {
     /// ```
     pub fn host_name(&self) -> Option<&str> {
         match self {
-            EndpointAddr::Ip(_) => None,
+            EndpointAddr::Ip(_) | EndpointAddr::Unix(_) => None,
             EndpointAddr::Name { host, .. } => Some(host),
         }
     }
@@ -79,6 +96,7 @@ impl fmt::Display for EndpointAddr {
         match self {
             EndpointAddr::Ip(a) => write!(f, "{a}"),
             EndpointAddr::Name { host, port } => write!(f, "{host}:{port}"),
+            EndpointAddr::Unix(path) => write!(f, "unix:{path}"),
         }
     }
 }
@@ -103,12 +121,13 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Parses `host:port`, `ip:port`, or `[ipv6]:port`.
+    /// Parses `host:port`, `ip:port`, `[ipv6]:port`, or `unix:/path` (0.10).
     ///
     /// Host names follow RFC 1123 (labels of 1 to 63 letters, digits, and
     /// hyphens, at most 253 bytes) and are stored in lowercase without a
     /// trailing dot. IPv6 zone ids, userinfo, paths, a port of 0, and a port
-    /// with a sign or a leading zero are refused.
+    /// with a sign or a leading zero are refused. The path of a socket is
+    /// absolute and names no folder.
     ///
     /// ```
     /// use proxy_net::{ConfigReason, Endpoint, EndpointErrorKind};
@@ -196,7 +215,8 @@ impl Endpoint {
 
     /// The name sent as TLS SNI and as `Host` when a route uses
     /// [`HostHeader::Endpoint`](crate::HostHeader::Endpoint). Default: the
-    /// endpoint's host name, or none for an address.
+    /// endpoint's host name, or none for an address. A Unix socket without one
+    /// is `localhost` in `Host`.
     ///
     /// ```
     /// let e = proxy_net::Endpoint::parse("10.0.0.1:443")?.server_name("app.internal")?;
@@ -248,6 +268,11 @@ impl Endpoint {
 
     /// Checks the settings that the setters cannot check alone.
     pub(crate) fn validate(&self) -> Result<(), ConfigReason> {
+        if let EndpointAddr::Unix(path) = &self.addr {
+            if !is_socket_path(path) {
+                return Err(ConfigReason::EndpointSyntax(EndpointErrorKind::SocketPath));
+            }
+        }
         if !(1..=1000).contains(&self.weight) {
             return Err(ConfigReason::Weight);
         }
@@ -271,10 +296,24 @@ impl FromStr for Endpoint {
     }
 }
 
+/// Whether `path` can be the path of a socket.
+fn is_socket_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.ends_with('/')
+        && path.len() <= MAX_SOCKET_PATH
+        && !path.chars().any(char::is_control)
+}
+
 /// The grammar of [`Endpoint::parse`].
 pub(crate) fn parse_addr(s: &[u8]) -> Result<EndpointAddr, EndpointErrorKind> {
     if s.is_empty() {
         return Err(EndpointErrorKind::Empty);
+    }
+    if let Some(path) = s.strip_prefix(UNIX).filter(|p| p.first() == Some(&b'/')) {
+        return match core::str::from_utf8(path) {
+            Ok(p) if is_socket_path(p) => Ok(EndpointAddr::Unix(p.into())),
+            _ => Err(EndpointErrorKind::SocketPath),
+        };
     }
     if s.len() > MAX_LEN {
         return Err(EndpointErrorKind::TooLong);
@@ -390,8 +429,38 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_takes_the_path_of_a_socket() {
+        let a = parse_addr(b"unix:/run/my app/http.sock").expect("path");
+        assert_eq!(a, EndpointAddr::Unix("/run/my app/http.sock".into()));
+        assert_eq!((a.port(), a.host_name()), (0, None));
+        let long = |n: usize| alloc::format!("unix:/{}", "a".repeat(n - 1));
+        assert!(parse_addr(long(MAX_SOCKET_PATH).as_bytes()).is_ok());
+        for bad in [
+            "unix:/",
+            "unix:/run/",
+            "unix:/a\nb",
+            "unix:/a\0b",
+            "unix:/a\u{85}b",
+            &long(MAX_SOCKET_PATH + 1),
+        ] {
+            assert_eq!(kind(bad), EndpointErrorKind::SocketPath, "{bad:?}");
+        }
+        // A host may be called unix; a path that is not absolute is no path.
+        assert_eq!(parse_addr(b"unix:80").expect("host").port(), 80);
+        assert_eq!(kind("unix:run/a"), EndpointErrorKind::Path);
+        // One made by hand is checked with the configuration.
+        let e = Endpoint::new(EndpointAddr::Unix("relative".into()));
+        assert!(e.validate().is_err());
+    }
+
+    #[test]
     fn test_display_round_trips() {
-        for s in ["10.0.0.1:80", "[2001:db8::1]:443", "app.internal:8080"] {
+        for s in [
+            "unix:/run/app.sock",
+            "10.0.0.1:80",
+            "[2001:db8::1]:443",
+            "app.internal:8080",
+        ] {
             let a = parse_addr(s.as_bytes()).expect(s);
             let again = parse_addr(a.to_string().as_bytes()).expect("again");
             assert_eq!(a, again);

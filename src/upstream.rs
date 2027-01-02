@@ -50,6 +50,59 @@ impl ProxyProtocol {
     }
 }
 
+/// Who has to be listening on the Unix sockets of a pool (0.10). The system
+/// tells it for each new connection, and it is checked before the first byte
+/// is sent.
+///
+/// It is the user the process had when it began to listen. A socket that an
+/// init system opens and hands on (socket activation) belongs to that system's
+/// user, usually root.
+///
+/// ```
+/// use proxy_net::{Pool, UnixPeer};
+/// // The account the application runs as: `id -u app`.
+/// let pool = Pool::new(["unix:/run/app/http.sock"]).unix_peer(UnixPeer::user(990));
+/// # let _ = pool;
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct UnixPeer {
+    user: Option<u32>,
+    group: Option<u32>,
+}
+
+impl UnixPeer {
+    /// A process of the user with this id.
+    pub fn user(uid: u32) -> UnixPeer {
+        UnixPeer {
+            user: Some(uid),
+            group: None,
+        }
+    }
+
+    /// Whose group has this id as well.
+    pub fn group(mut self, gid: u32) -> UnixPeer {
+        self.group = Some(gid);
+        self
+    }
+
+    /// Whoever listens. For a socket in a folder that only trusted users can
+    /// write to.
+    pub fn any() -> UnixPeer {
+        UnixPeer {
+            user: None,
+            group: None,
+        }
+    }
+
+    /// Whether a process with these ids may be there. What the system did not
+    /// tell does not match.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn accepts(&self, uid: Option<u32>, gid: Option<u32>) -> bool {
+        self.user.is_none_or(|u| uid == Some(u)) && self.group.is_none_or(|g| gid == Some(g))
+    }
+}
+
 /// Which certificates an upstream's must chain to.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -298,5 +351,19 @@ mod tests {
         );
         assert!(ProxyProtocol::v2().is_on());
         assert!(!ProxyProtocol::default().is_on());
+    }
+
+    #[test]
+    fn test_who_may_listen() {
+        let user = UnixPeer::user(990);
+        assert!(user.accepts(Some(990), Some(7)) && user.accepts(Some(990), None));
+        assert!(!user.accepts(Some(0), Some(7)) && !user.accepts(None, None));
+        let both = user.group(7);
+        assert!(both.accepts(Some(990), Some(7)));
+        assert!(!both.accepts(Some(990), Some(8)) && !both.accepts(Some(990), None));
+        assert!(!both.accepts(Some(991), Some(7)));
+        assert!(UnixPeer::any().accepts(None, None));
+        // User 0 is a user, not "any".
+        assert!(!UnixPeer::user(0).accepts(Some(1), None));
     }
 }
